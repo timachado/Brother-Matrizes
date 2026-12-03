@@ -56,6 +56,10 @@ android {
 
     buildTypes {
         debug {
+            buildConfigField(
+                "boolean", "ENABLE_INNOVIS_CENTERED_PES_QA",
+                (providers.gradleProperty("brotherInnovisCenteredQa").orNull == "true").toString()
+            )
             // QA paralela: não substitui nem desinstala a versão comercial.
             // Só ativar com -PbrotherCheckoutQaParallel=true.
             if (providers.gradleProperty("brotherNameEditorQa").orNull == "true") {
@@ -63,6 +67,16 @@ android {
                 // Este sufixo NUNCA é aplicado em release comercial.
                 applicationIdSuffix = ".nameqa"
                 versionNameSuffix = "-NAMEQA"
+            } else if (providers.gradleProperty("brotherInnovisCenteredQa").orNull == "true") {
+                // Origem PEC centralizada para investigar recorte na Innov-is.
+                // Nova identificação para coexistir com a QA Tatami anterior.
+                applicationIdSuffix = ".innoviscenterqa"
+                versionNameSuffix = "-INNOVIS-CENTER-QA"
+            } else if (providers.gradleProperty("brotherInnovisTatamiQa").orNull == "true") {
+                // Hotfix experimental de saltos Tatami na Innov-is; não publica
+                // nem substitui a versão comercial ou QA anteriores.
+                applicationIdSuffix = ".innovisqa"
+                versionNameSuffix = "-INNOVIS-TATAMI-QA"
             } else if (providers.gradleProperty("brotherSvgSuiteQa").orNull == "true") {
                 // Suite SVG unificada: APK de homologação, isolado da versão comercial.
                 applicationIdSuffix = ".svgsuiteqa"
@@ -105,6 +119,8 @@ android {
         }
 
         release {
+            // Exclusivamente QA: jamais alterar o exportador de produção.
+            buildConfigField("boolean", "ENABLE_INNOVIS_CENTERED_PES_QA", "false")
             // Commercial release must NEVER use the resettable per-device beta counters.
             buildConfigField("boolean", "BETA_LOCAL_IMPORTS", "false")
             isMinifyEnabled = false
