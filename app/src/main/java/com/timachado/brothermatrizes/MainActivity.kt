@@ -47,6 +47,7 @@ import com.timachado.brothermatrizes.core.embroidery.GeneratedMatrixPipeline
 import com.timachado.brothermatrizes.core.embroidery.HoopProfile
 import com.timachado.brothermatrizes.core.embroidery.VectorArtwork
 import com.timachado.brothermatrizes.core.embroidery.MatrixConverter
+import com.timachado.brothermatrizes.core.embroidery.PesExportProfile
 import com.timachado.brothermatrizes.core.embroidery.NamePersonalization
 import com.timachado.brothermatrizes.font.ImportedFontStore
 import com.timachado.brothermatrizes.font.ImportedFontMatrixGenerator
@@ -1270,7 +1271,12 @@ private fun BrotherMatrizesApp(
                         targetFormat =
                             targetFormat,
                         outputSuffix =
-                            suffix
+                            suffix,
+                        pesExportProfile =
+                            if (BuildConfig.ENABLE_INNOVIS_CENTERED_PES_QA &&
+                                targetFormat.equals("PES", ignoreCase = true)) {
+                                PesExportProfile.BROTHER_CENTERED_QA
+                            } else PesExportProfile.BROTHER_MACHINE
                     )
                 }
 
@@ -1359,7 +1365,12 @@ private fun BrotherMatrizesApp(
                         targetFormat =
                             targetFormat,
                         outputSuffix =
-                            suffix
+                            suffix,
+                        pesExportProfile =
+                            if (BuildConfig.ENABLE_INNOVIS_CENTERED_PES_QA &&
+                                targetFormat.equals("PES", ignoreCase = true)) {
+                                PesExportProfile.BROTHER_CENTERED_QA
+                            } else PesExportProfile.BROTHER_MACHINE
                     )
                 }
 
