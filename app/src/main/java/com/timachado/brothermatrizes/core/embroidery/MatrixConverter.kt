@@ -13,7 +13,7 @@ import org.embroideryio.embroideryio.EmbThread
 import org.embroideryio.embroideryio.EmbroideryIO
 
 /** Perfil de saída PES. O formato da máquina deve permanecer intocado. */
-enum class PesExportProfile { BROTHER_MACHINE, PE_DESIGN_PC }
+enum class PesExportProfile { BROTHER_MACHINE, PE_DESIGN_PC, BROTHER_CENTERED_QA }
 
 object MatrixConverter {
     /*
@@ -87,7 +87,11 @@ object MatrixConverter {
                 buildOutputPattern(
                     design =
                         normalized,
-                    positiveOriginForPes = format == "PES" && !forPeDesign
+                    // Centro PES somente no perfil explicitamente experimental.
+                    // O modo comercial original permanece inalterado.
+                    positiveOriginForPes = format == "PES" &&
+                        !forPeDesign &&
+                        pesExportProfile != PesExportProfile.BROTHER_CENTERED_QA
                 )
             if (forPeDesign) {
                 // Rótulo PEC aceita melhor ASCII curto; o arquivo original não muda.
