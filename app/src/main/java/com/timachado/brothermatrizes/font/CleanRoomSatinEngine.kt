@@ -203,6 +203,9 @@ internal object CleanRoomSatinEngine {
                     // quantized needle chord stays inside this glyph.
                     continuousEdge = { from, to ->
                         canContinueSatinEdge(contours, from, to, options.satinDensityMm)
+                    },
+                    underlayTurn = { from, to ->
+                        canSewUnderlayTurn(contours, from, to)
                     }
                 )
                 sewnGlyphs++
@@ -1588,13 +1591,23 @@ internal object CleanRoomSatinEngine {
             rasterRailStaysInsideOutline(contours, a, b)
     }
 
+    // Only the turn from the current path's center run into its first
+    // reverse Satin rail. Never return over the whole finished coverage.
+    internal fun canSewUnderlayTurn(contours: List<List<V>>, from: V, to: V): Boolean {
+        val a = V(from.x.roundToInt().toFloat(), from.y.roundToInt().toFloat())
+        val b = V(to.x.roundToInt().toFloat(), to.y.roundToInt().toFloat())
+        return length(a, b) <= 30f && rasterRailStaysInsideOutline(contours, a, b)
+    }
+
     internal fun stitchPlannedGlyphForTest(
         planned: PlannedGlyph,
         underlay: SatinUnderlayMode = SatinUnderlayMode.NONE,
-        continuousEdge: ((V, V) -> Boolean)? = null
+        continuousEdge: ((V, V) -> Boolean)? = null,
+        underlayTurn: ((V, V) -> Boolean)? = null
     ): List<EmbroideryPoint> {
         val points = mutableListOf<EmbroideryPoint>()
-        Stitcher(points).sewGlyph(planned.rails, underlay, continuousEdge = continuousEdge)
+        Stitcher(points).sewGlyph(planned.rails, underlay,
+            continuousEdge = continuousEdge, underlayTurn = underlayTurn)
         return points
     }
 
@@ -1634,7 +1647,8 @@ internal object CleanRoomSatinEngine {
             paths: List<List<Rail>>,
             underlay: SatinUnderlayMode,
             forceJumpBetweenPaths: Boolean = false,
-            continuousEdge: ((V, V) -> Boolean)? = null
+            continuousEdge: ((V, V) -> Boolean)? = null,
+            underlayTurn: ((V, V) -> Boolean)? = null
         ) {
             var anchored = false
             paths.forEach { rows ->
@@ -1655,7 +1669,11 @@ internal object CleanRoomSatinEngine {
                 val lastPos = needle
                 // Caminhos distintos de fonte cursiva não devem criar
                 // costura de ligação nem quando as bordas quase se tocam.
-                if (forceJumpBetweenPaths || lastPos == null ||
+                val safeTurn = doUnderlay && lastPos != null &&
+                    underlayTurn?.invoke(lastPos, entry) == true
+                if (safeTurn) {
+                    sew(entry)
+                } else if (forceJumpBetweenPaths || lastPos == null ||
                     length(lastPos, entry) > 4f
                 ) jump(entry) else sew(entry)
                 if (!anchored) {
