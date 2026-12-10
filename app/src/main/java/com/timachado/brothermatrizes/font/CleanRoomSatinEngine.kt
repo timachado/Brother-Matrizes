@@ -198,7 +198,12 @@ internal object CleanRoomSatinEngine {
                         outlines.contextualShapingPreserved
                     ) SatinUnderlayMode.NONE else options.satinUnderlayMode,
                     forceJumpBetweenPaths =
-                        useVectorColumnFill || outlines.contextualShapingPreserved
+                        useVectorColumnFill || outlines.contextualShapingPreserved,
+                    // Only allow a longer edge transition when the actual
+                    // quantized needle chord stays inside this glyph.
+                    continuousEdge = { from, to ->
+                        canContinueSatinEdge(contours, from, to, options.satinDensityMm)
+                    }
                 )
                 sewnGlyphs++
             }
@@ -1571,12 +1576,25 @@ internal object CleanRoomSatinEngine {
         return out
     }
 
+    internal fun canContinueSatinEdge(
+        contours: List<List<V>>, from: V, to: V, densityMm: Float
+    ): Boolean {
+        // Only extend the existing 0.8 mm threshold by the configured pitch.
+        // Check the actual 0.1 mm machine grid, not an unrounded float chord.
+        val a = V(from.x.roundToInt().toFloat(), from.y.roundToInt().toFloat())
+        val b = V(to.x.roundToInt().toFloat(), to.y.roundToInt().toFloat())
+        val limit = (densityMm * 10f + 2f).coerceIn(8f, 14f)
+        return length(a, b) <= limit &&
+            rasterRailStaysInsideOutline(contours, a, b)
+    }
+
     internal fun stitchPlannedGlyphForTest(
         planned: PlannedGlyph,
-        underlay: SatinUnderlayMode = SatinUnderlayMode.NONE
+        underlay: SatinUnderlayMode = SatinUnderlayMode.NONE,
+        continuousEdge: ((V, V) -> Boolean)? = null
     ): List<EmbroideryPoint> {
         val points = mutableListOf<EmbroideryPoint>()
-        Stitcher(points).sewGlyph(planned.rails, underlay)
+        Stitcher(points).sewGlyph(planned.rails, underlay, continuousEdge = continuousEdge)
         return points
     }
 
@@ -1615,7 +1633,8 @@ internal object CleanRoomSatinEngine {
         fun sewGlyph(
             paths: List<List<Rail>>,
             underlay: SatinUnderlayMode,
-            forceJumpBetweenPaths: Boolean = false
+            forceJumpBetweenPaths: Boolean = false,
+            continuousEdge: ((V, V) -> Boolean)? = null
         ) {
             var anchored = false
             paths.forEach { rows ->
@@ -1656,7 +1675,10 @@ internal object CleanRoomSatinEngine {
                     val entry = if (index % 2 == 0) rail.a else rail.b
                     val exit = if (index % 2 == 0) rail.b else rail.a
                     val position = needle
-                    if (position == null || length(position, entry) > 8f) {
+                    val safeExtendedEdge = index > 0 && position != null &&
+                        length(position, entry) > 8f &&
+                        continuousEdge?.invoke(position, entry) == true
+                    if (position == null || (length(position, entry) > 8f && !safeExtendedEdge)) {
                         // Nunca criar uma costura de ligação através de
                         // vazados ou entre partes desconectadas.
                         jump(entry)
