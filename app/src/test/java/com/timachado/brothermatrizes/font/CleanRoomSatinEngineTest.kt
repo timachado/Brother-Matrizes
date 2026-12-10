@@ -1,5 +1,6 @@
 package com.timachado.brothermatrizes.font
 
+import com.timachado.brothermatrizes.core.embroidery.EmbroideryPoint
 import com.timachado.brothermatrizes.core.embroidery.SatinUnderlayMode
 import com.timachado.brothermatrizes.core.embroidery.StitchCommand
 import org.junit.Assert.assertEquals
@@ -972,5 +973,405 @@ class CleanRoomSatinEngineTest {
             "O underlay nao pode duplicar o preenchimento completo.",
             underlayStitches < plainStitches * 1.5f
         )
+    }
+
+    @Test
+    fun longSatinTravelGetsOneCutAndLocalLocksWithoutChangingRails() {
+        fun p(x: Int, cmd: StitchCommand) = EmbroideryPoint(x, 0, cmd, 0)
+        val source = listOf(
+            p(0, StitchCommand.JUMP), p(20, StitchCommand.STITCH),
+            p(50, StitchCommand.JUMP), p(100, StitchCommand.JUMP),
+            p(120, StitchCommand.STITCH), p(130, StitchCommand.STITCH)
+        )
+        val result = CleanRoomSatinEngine.finishLongSatinTravel(source)
+        assertEquals(listOf(
+            source[0], source[1], p(16, StitchCommand.STITCH), source[1],
+            p(20, StitchCommand.TRIM), source[2], source[3],
+            p(104, StitchCommand.STITCH), p(100, StitchCommand.STITCH),
+            source[4], source[5]
+        ), result)
+        assertEquals(result, CleanRoomSatinEngine.finishLongSatinTravel(result))
+    }
+
+    @Test
+    fun shortTravelAndUnsafeAnchorsRemainUnchanged() {
+        fun p(x: Int, cmd: StitchCommand) = EmbroideryPoint(x, 0, cmd, 0)
+        val short = listOf(p(0, StitchCommand.JUMP), p(20, StitchCommand.STITCH),
+            p(70, StitchCommand.JUMP), p(90, StitchCommand.STITCH))
+        val unsafe = listOf(p(0, StitchCommand.JUMP), p(1, StitchCommand.STITCH),
+            p(100, StitchCommand.JUMP), p(120, StitchCommand.STITCH))
+        val initial = listOf(p(100, StitchCommand.JUMP), p(120, StitchCommand.STITCH))
+        listOf(short, unsafe, initial).forEach {
+            assertEquals(it, CleanRoomSatinEngine.finishLongSatinTravel(it))
+        }
+    }
+
+    @Test
+    fun existingShortLocksAreNotDuplicatedAtLongTravel() {
+        fun p(x: Int, cmd: StitchCommand) = EmbroideryPoint(x, 0, cmd, 0)
+        val source = listOf(p(0, StitchCommand.JUMP), p(20, StitchCommand.STITCH),
+            p(16, StitchCommand.STITCH), p(20, StitchCommand.STITCH),
+            p(100, StitchCommand.JUMP), p(104, StitchCommand.STITCH),
+            p(100, StitchCommand.STITCH), p(120, StitchCommand.STITCH))
+        val result = CleanRoomSatinEngine.finishLongSatinTravel(source)
+        assertEquals(1, result.count { it.command == StitchCommand.TRIM })
+        assertEquals(source, result.filter { it.command != StitchCommand.TRIM })
+    }
+
+    @Test
+    fun widerPitchKeepsContinuousSatinEdgeInsteadOfJumpingEveryRow() {
+        val rails = (0..2).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(i * 10f, 0f),
+                CleanRoomSatinEngine.V(i * 10f, 10f)
+            )
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 3, 0)
+        val outline = listOf(rectangle(-2f, -2f, 24f, 14f))
+        val old = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph)
+        val improved = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            continuousEdge = { a, b ->
+                CleanRoomSatinEngine.canContinueSatinEdge(outline, a, b, 1f)
+            })
+        assertEquals(3, old.count { it.command == StitchCommand.JUMP })
+        assertEquals(1, improved.count { it.command == StitchCommand.JUMP })
+        assertEquals(old.map { it.xUnits to it.yUnits },
+            improved.map { it.xUnits to it.yUnits })
+    }
+
+    @Test
+    fun adaptiveSatinEdgeRejectsCounterDetachedRegionsAndLongChord() {
+        val a = CleanRoomSatinEngine.V(0f, 10f)
+        val b = CleanRoomSatinEngine.V(10f, 10f)
+        val outer = rectangle(-2f, -2f, 24f, 16f)
+        val hole = rectangle(4f, 8f, 2f, 4f).reversed()
+        assertFalse(CleanRoomSatinEngine.canContinueSatinEdge(
+            listOf(outer, hole), a, b, 1f))
+        assertFalse(CleanRoomSatinEngine.canContinueSatinEdge(
+            listOf(rectangle(-2f, -2f, 6f, 16f),
+                rectangle(6f, -2f, 16f, 16f)), a, b, 1f))
+        assertFalse(CleanRoomSatinEngine.canContinueSatinEdge(
+            listOf(outer), a, CleanRoomSatinEngine.V(20f, 10f), 1.2f))
+        assertFalse(CleanRoomSatinEngine.canContinueSatinEdge(
+            listOf(outer), a, b, 0.4f))
+    }
+
+    @Test
+    fun adaptiveSatinEdgeNeverJoinsSeparatePlannedPaths() {
+        val rails = listOf(0f, 10f).map { x ->
+            listOf(CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(x, 0f),
+                CleanRoomSatinEngine.V(x, 10f)))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(rails, 2, 0)
+        val old = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph)
+        val improved = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            continuousEdge = { _, _ -> true })
+        assertEquals(old, improved)
+    }
+
+    @Test
+    fun centerRunTurnsIntoReverseSatinWithoutUnnecessaryJump() {
+        val rails = (0..5).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(i * 4f, 0f),
+                CleanRoomSatinEngine.V(i * 4f, 20f))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 6, 0)
+        val outline = listOf(rectangle(-2f, -2f, 24f, 24f))
+        val old = CleanRoomSatinEngine.stitchPlannedGlyphForTest(
+            glyph, SatinUnderlayMode.CENTER)
+        val improved = CleanRoomSatinEngine.stitchPlannedGlyphForTest(
+            glyph, SatinUnderlayMode.CENTER,
+            underlayTurn = { a, b ->
+                CleanRoomSatinEngine.canSewUnderlayTurn(outline, a, b)
+            })
+        assertEquals(old.count { it.command == StitchCommand.JUMP } - 1,
+            improved.count { it.command == StitchCommand.JUMP })
+        assertEquals(old.map { it.xUnits to it.yUnits },
+            improved.map { it.xUnits to it.yUnits })
+        assertEquals(StitchCommand.STITCH,
+            improved.first { it.xUnits == 20 && it.yUnits == 0 }.command)
+        assertEquals(6, improved.zipWithNext().count { (a, b) ->
+            b.command == StitchCommand.STITCH && a.xUnits == b.xUnits &&
+                kotlin.math.abs(a.yUnits - b.yUnits) == 20
+        })
+    }
+
+    @Test
+    fun underlayTurnCannotCrossCounterOrExtendBeyondThreeMillimeters() {
+        val outer = rectangle(-2f, -2f, 50f, 24f)
+        val hole = rectangle(4f, 8f, 2f, 4f).reversed()
+        val a = CleanRoomSatinEngine.V(0f, 10f)
+        val b = CleanRoomSatinEngine.V(10f, 10f)
+        assertTrue(CleanRoomSatinEngine.canSewUnderlayTurn(listOf(outer), a, b))
+        assertFalse(CleanRoomSatinEngine.canSewUnderlayTurn(listOf(outer, hole), a, b))
+        assertFalse(CleanRoomSatinEngine.canSewUnderlayTurn(listOf(outer), a,
+            CleanRoomSatinEngine.V(35f, 10f)))
+    }
+
+    @Test
+    fun reverseTurnDoesNotAddCoverageWhenUnderlayIsDisabled() {
+        val rails = (0..5).map { i ->
+            CleanRoomSatinEngine.Rail(CleanRoomSatinEngine.V(i * 4f, 0f),
+                CleanRoomSatinEngine.V(i * 4f, 20f))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 6, 0)
+        val old = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph)
+        val improved = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            underlayTurn = { _, _ -> true })
+        assertEquals(old, improved)
+    }
+
+    @Test
+    fun contextualFillUsesExactIntervalsEvenWhenRasterMergesNarrowCounter() {
+        val outer = rectangle(0f, 0f, 80f, 40f)
+        val counter = rectangle(10f, 19.2f, 60f, .8f).reversed()
+        val contours = listOf(outer, counter)
+        val result = CleanRoomSatinEngine.planContextualFill(contours, .4f)
+        val interior = result.rails.flatten().filter { it.middle.x in 12f..68f }
+        assertTrue(interior.isNotEmpty())
+        assertTrue(interior.any { it.b.y <= 19.201f })
+        assertTrue(interior.any { it.a.y >= 19.999f })
+        assertTrue("A máscara não pode fechar o vazado vetorial fino.",
+            interior.none { it.a.y < 19.5f && it.b.y > 19.5f })
+    }
+
+    @Test
+    fun detachedDiamondMarkUsesVectorEdgesRatherThanRasterEnvelope() {
+        val diamond = listOf(
+            CleanRoomSatinEngine.V(10f, -32f),
+            CleanRoomSatinEngine.V(18f, -24f),
+            CleanRoomSatinEngine.V(10f, -16f),
+            CleanRoomSatinEngine.V(2f, -24f)
+        )
+        val plan = CleanRoomSatinEngine.planContours(
+            listOf(rectangle(0f, 0f, 20f, 92f), diamond),
+            densityMm = .3f, pullMm = 0f)
+        val mark = plan.rails.flatten().filter { it.middle.y < -15f }
+        assertTrue(mark.size >= 3)
+        assertTrue("O pingo mantém as bordas inclinadas do vetor.",
+            mark.all { r ->
+                val radius = 8f - kotlin.math.abs(r.middle.y + 24f)
+                r.a.x >= 10f - radius - .02f &&
+                    r.b.x <= 10f + radius + .02f
+            })
+    }
+
+    @Test
+    fun centerRunShortensStrideToFollowCurvedStroke() {
+        val centers = (0..8).map { i ->
+            val x = i * 4f
+            CleanRoomSatinEngine.V(x, if (i <= 4) x else 32f - x)
+        }
+        val rows = centers.map { c ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(c.x, c.y - 1f),
+                CleanRoomSatinEngine.V(c.x, c.y + 1f))
+        }
+        // At the bend, a shortcut may cross empty fabric. Only allow
+        // chords entirely on one side of the apex in this fixture.
+        val route = CleanRoomSatinEngine.safeCenterRun(rows) { a, b ->
+            (a.x <= 16f && b.x <= 16f) ||
+                (a.x >= 16f && b.x >= 16f)
+        }
+        assertNotNull(route)
+        assertEquals(listOf(centers.first(), centers[4], centers.last()), route)
+    }
+
+    @Test
+    fun guardedCenterRunRejectsCounterWithoutChangingCover() {
+        val rails = (0..5).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(i * 4f, 0f),
+                CleanRoomSatinEngine.V(i * 4f, 20f))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 6, 0)
+        val contours = listOf(rectangle(-2f, -2f, 24f, 24f),
+            rectangle(9f, 8f, 2f, 4f).reversed())
+        val guard = { a: CleanRoomSatinEngine.V, b: CleanRoomSatinEngine.V ->
+            CleanRoomSatinEngine.canSewUnderlayTurn(contours, a, b)
+        }
+        assertNull(CleanRoomSatinEngine.safeCenterRun(rails, guard))
+        val baseline = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph)
+        val actual = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            underlay = SatinUnderlayMode.CENTER,
+            underlayTurn = guard, centerRunSegment = guard)
+        assertEquals(baseline, actual)
+    }
+
+    @Test
+    fun guardedCenterRunKeepsSingleReverseSatinCoverage() {
+        val rails = (0..5).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(i * 4f, 0f),
+                CleanRoomSatinEngine.V(i * 4f, 20f))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 6, 0)
+        val contours = listOf(rectangle(-2f, -2f, 24f, 24f))
+        val guard = { a: CleanRoomSatinEngine.V, b: CleanRoomSatinEngine.V ->
+            CleanRoomSatinEngine.canSewUnderlayTurn(contours, a, b)
+        }
+        val actual = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            underlay = SatinUnderlayMode.CENTER,
+            underlayTurn = guard, centerRunSegment = guard)
+        assertEquals(1, actual.count { it.command == StitchCommand.JUMP })
+        assertEquals(6, actual.zipWithNext().count { (a, b) ->
+            b.command == StitchCommand.STITCH && a.xUnits == b.xUnits &&
+                kotlin.math.abs(a.yUnits - b.yUnits) == 20
+        })
+    }
+
+    @Test
+    fun adaptiveCurveAddsVectorRailOnlyWhenBothEdgesHaveRoom() {
+        val before = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(0f, 0f), CleanRoomSatinEngine.V(0f, 20f))
+        val after = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(4f, 0f), CleanRoomSatinEngine.V(7.9f, 19.6f))
+        val middle = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(2f, 0f), CleanRoomSatinEngine.V(3.95f, 19.8f))
+        val actual = CleanRoomSatinEngine.refineCurvedSatinRows(
+            listOf(before, after), 4f, { _, _ -> middle }, { _, _ -> true })
+        assertEquals(listOf(before, middle, after), actual)
+    }
+
+    @Test
+    fun adaptiveCurveDoesNotCrowdInnerEdgeOrChangeStraightRuns() {
+        val before = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(0f, 0f), CleanRoomSatinEngine.V(0f, 20f))
+        val tight = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(1f, 0f), CleanRoomSatinEngine.V(10f, 18f))
+        val straight = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(4f, 0f), CleanRoomSatinEngine.V(4f, 20f))
+        for (after in listOf(tight, straight)) {
+            val original = listOf(before, after)
+            val actual = CleanRoomSatinEngine.refineCurvedSatinRows(
+                original, 4f, { _, _ -> error("Do not add a rail") }, { _, _ -> true })
+            assertEquals(original, actual)
+        }
+    }
+
+    @Test
+    fun adaptiveCurveRejectsUnsafeCenterChordOrMissingVectorRail() {
+        val before = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(0f, 0f), CleanRoomSatinEngine.V(0f, 20f))
+        val after = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(4f, 0f), CleanRoomSatinEngine.V(7.9f, 19.6f))
+        val middle = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(2f, 0f), CleanRoomSatinEngine.V(3.95f, 19.8f))
+        val original = listOf(before, after)
+        assertEquals(original, CleanRoomSatinEngine.refineCurvedSatinRows(
+            original, 4f, { _, _ -> middle }, { _, _ -> false }))
+        assertEquals(original, CleanRoomSatinEngine.refineCurvedSatinRows(
+            original, 4f, { _, _ -> null }, { _, _ -> true }))
+    }
+
+    @Test
+    fun overlappingCursiveOutlinesDoNotTruncateSatinAtInternalEdges() {
+        val contours = listOf(
+            rectangle(0f, 0f, 18f, 30f),
+            rectangle(12f, 0f, 18f, 30f))
+        val center = CleanRoomSatinEngine.V(15f, 15f)
+        val rail = CleanRoomSatinEngine.exactVectorRail(
+            contours, center, CleanRoomSatinEngine.V(1f, 0f), 0f)
+        assertNotNull(rail)
+        assertEquals(0f, rail!!.a.x, .001f)
+        assertEquals(30f, rail.b.x, .001f)
+        val reverse = CleanRoomSatinEngine.exactVectorRail(
+            contours, center, CleanRoomSatinEngine.V(-1f, 0f), 0f)
+        assertEquals(rail.b, reverse!!.a)
+        assertEquals(rail.a, reverse.b)
+    }
+
+    @Test
+    fun coincidentCursiveContourEdgesDoNotCreateFalseSeam() {
+        val contours = listOf(
+            rectangle(0f, 0f, 15f, 30f),
+            rectangle(15f, 0f, 15f, 30f))
+        val rail = CleanRoomSatinEngine.exactVectorRail(
+            contours, CleanRoomSatinEngine.V(12f, 15f),
+            CleanRoomSatinEngine.V(1f, 0f), 0f)
+        assertNotNull(rail)
+        assertEquals(0f, rail!!.a.x, .001f)
+        assertEquals(30f, rail.b.x, .001f)
+    }
+
+    @Test
+    fun trueNarrowCounterStillStopsSatinAtItsActualBoundary() {
+        val contours = listOf(rectangle(0f, 0f, 30f, 30f),
+            rectangle(12f, 4f, .2f, 22f).reversed())
+        val rail = CleanRoomSatinEngine.exactVectorRail(
+            contours, CleanRoomSatinEngine.V(6f, 15f),
+            CleanRoomSatinEngine.V(1f, 0f), 0f)
+        assertNotNull(rail)
+        assertEquals(0f, rail!!.a.x, .001f)
+        assertEquals(12f, rail.b.x, .001f)
+        assertNull(CleanRoomSatinEngine.exactVectorRail(
+            contours, CleanRoomSatinEngine.V(12.1f, 15f),
+            CleanRoomSatinEngine.V(1f, 0f), 0f))
+    }
+
+    @Test
+    fun junctionOwnershipRemovesFullyCoveredCrossStrokeButKeepsNewBranch() {
+        val owner = (0..4).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(0f, i * 4f),
+                CleanRoomSatinEngine.V(20f, i * 4f))
+        }
+        val redundant = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(10f, 0f),
+            CleanRoomSatinEngine.V(10f, 16f))
+        val uncovered = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(14f, 0f),
+            CleanRoomSatinEngine.V(14f, 30f))
+        val plan = CleanRoomSatinEngine.partitionCoveredJunctions(
+            listOf(owner, listOf(redundant, uncovered)), 4f)
+        assertEquals(listOf(owner, listOf(uncovered)), plan)
+    }
+
+    @Test
+    fun junctionOwnershipPreservesActualGapBetweenPriorStitches() {
+        val owner = listOf(0f, 4f, 12f, 16f).map { y ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(0f, y),
+                CleanRoomSatinEngine.V(20f, y))
+        }
+        val branch = listOf(CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(10f, 0f),
+            CleanRoomSatinEngine.V(10f, 16f)))
+        val plan = listOf(owner, branch)
+        assertEquals(plan, CleanRoomSatinEngine.partitionCoveredJunctions(plan, 4f))
+    }
+
+    @Test
+    fun junctionOwnershipNeverPrunesWithinSameColumnOrParallelColumn() {
+        val rows = (0..4).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(0f, i * 4f),
+                CleanRoomSatinEngine.V(20f, i * 4f))
+        }
+        assertEquals(listOf(rows),
+            CleanRoomSatinEngine.partitionCoveredJunctions(listOf(rows), 4f))
+        val adjacent = rows.map { r -> CleanRoomSatinEngine.Rail(
+            r.a.copy(y = r.a.y + 2f), r.b.copy(y = r.b.y + 2f)) }
+        val plan = listOf(rows, adjacent)
+        assertEquals(plan, CleanRoomSatinEngine.partitionCoveredJunctions(plan, 4f))
+    }
+
+    @Test
+    fun junctionOwnershipSplitsPathAtRemovedBarWithoutConnectingSeparatePieces() {
+        val owner = (0..4).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(0f, i * 4f),
+                CleanRoomSatinEngine.V(20f, i * 4f))
+        }
+        fun vertical(x: Float, bottom: Float) = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(x, 0f), CleanRoomSatinEngine.V(x, bottom))
+        val first = vertical(6f, 30f)
+        val middle = vertical(10f, 16f)
+        val last = vertical(14f, 30f)
+        assertEquals(listOf(owner, listOf(first), listOf(last)),
+            CleanRoomSatinEngine.partitionCoveredJunctions(
+                listOf(owner, listOf(first, middle, last)), 4f))
     }
 }

@@ -194,11 +194,21 @@ internal object CleanRoomSatinEngine {
                 }
                 stitcher.sewGlyph(
                     paths = plan.rails,
-                    underlay = if (useVectorColumnFill ||
-                        outlines.contextualShapingPreserved
-                    ) SatinUnderlayMode.NONE else options.satinUnderlayMode,
+                    underlay = if (useVectorColumnFill)
+                        SatinUnderlayMode.NONE else options.satinUnderlayMode,
                     forceJumpBetweenPaths =
-                        useVectorColumnFill || outlines.contextualShapingPreserved
+                        useVectorColumnFill || outlines.contextualShapingPreserved,
+                    // Only allow a longer edge transition when the actual
+                    // quantized needle chord stays inside this glyph.
+                    continuousEdge = { from, to ->
+                        canContinueSatinEdge(contours, from, to, options.satinDensityMm)
+                    },
+                    underlayTurn = { from, to ->
+                        canSewUnderlayTurn(contours, from, to)
+                    },
+                    centerRunSegment = { from, to ->
+                        canSewUnderlayTurn(contours, from, to)
+                    }
                 )
                 sewnGlyphs++
             }
@@ -227,7 +237,7 @@ internal object CleanRoomSatinEngine {
         val firstAttempt = runCatching {
             buildStitches(useVectorColumnFill = false).also { verifySilhouette(it) }
         }
-        val points = firstAttempt.getOrElse { primaryError ->
+        val coveragePoints = firstAttempt.getOrElse { primaryError ->
             val safeAlternative = runCatching {
                 buildStitches(useVectorColumnFill = true).also { verifySilhouette(it) }
             }
@@ -244,6 +254,9 @@ internal object CleanRoomSatinEngine {
                 )
             }
         }
+        // The imported Satin sequence bypasses MachineFinishing. Finish only
+        // long, disconnected travel here; do not run a second global lock pass.
+        val points = finishLongSatinTravel(coveragePoints).toMutableList()
         val last = points.last()
         points.add(last.copy(command = StitchCommand.END))
         val coords = points.filter { it.command != StitchCommand.END }
@@ -403,9 +416,7 @@ internal object CleanRoomSatinEngine {
         val maxBarUnits = 60f
         val active = mutableListOf<MutableList<Rail>>()
         val completed = mutableListOf<List<Rail>>()
-        data class Section(
-            val top: Int, val bottom: Int, val railTop: Float, val railBottom: Float
-        )
+        data class Section(val top: Float, val bottom: Float)
         var oldRanges = emptyList<Section>()
 
         fun endTracks() {
@@ -415,39 +426,17 @@ internal object CleanRoomSatinEngine {
         }
         for (x in 1 until raster.width - 1 step colPitch) {
             val atX = raster.left + x * raster.step
-            val vectorSpans = vectorSpansAtX(contours, atX)
+            // Raster defines the bounded sampling grid only. Never replace
+            // multiple exact vector intervals (or an empty interval) with
+            // a raster band: that closes narrow counters and roughens edges.
             val next = ArrayList<Section>()
-            var y = 1
-            while (y < raster.height - 1) {
-                if (!raster.inside(x, y)) { y++; continue }
-                val top = y
-                while (y < raster.height - 1 && raster.inside(x, y)) y++
-                val bottom = y - 1
-                if (bottom < top) continue
-                val maskTop = raster.top + (top - 0.3f) * raster.step
-                val maskBottom = raster.top + (bottom + 0.3f) * raster.step
-                // Multiple outline spans in the same raster band indicate
-                // a real narrow counter. Never close it with one long rail.
-                val touching = vectorSpans.filter { (low, high) ->
-                    high >= maskTop - raster.step &&
-                        low <= maskBottom + raster.step
-                }
-                val exact = touching.singleOrNull()
-                val railTop = exact?.first ?: maskTop
-                val railBottom = exact?.second ?: maskBottom
-                val sectionLength = (railBottom - railTop).coerceAtLeast(0f)
-                val pieces = max(1, ceil(sectionLength / maxBarUnits).toInt())
+            for ((top, bottom) in vectorSpansAtX(contours, atX)) {
+                val width = bottom - top
+                if (width < 0.55f) continue
+                val pieces = max(1, ceil(width / maxBarUnits).toInt())
                 for (piece in 0 until pieces) {
-                    val a = top + ((bottom - top + 1) * piece) / pieces
-                    val b = top + ((bottom - top + 1) * (piece + 1)) /
-                        pieces - 1
-                    if (a <= b) {
-                        next += Section(
-                            a, b,
-                            railTop + sectionLength * piece / pieces,
-                            railTop + sectionLength * (piece + 1) / pieces
-                        )
-                    }
+                    next += Section(top + width * piece / pieces,
+                        top + width * (piece + 1) / pieces)
                 }
             }
             // Spans in consecutive columns belong to one satin track only
@@ -473,8 +462,8 @@ internal object CleanRoomSatinEngine {
                     matchedOld += match
                     active[match]
                 }
-                val yTop = section.railTop
-                val yBottom = section.railBottom
+                val yTop = section.top
+                val yBottom = section.bottom
                 if (yBottom - yTop >= 0.55f) {
                     track += Rail(V(atX, yTop), V(atX, yBottom))
                 }
@@ -590,6 +579,198 @@ internal object CleanRoomSatinEngine {
         }
     }
 
+    /**
+     * A fixed centre pitch leaves a fan-shaped gap at the outer edge of a
+     * curved satin column. Insert at most one genuine transverse vector bar
+     * per eligible gap, without packing the inner edge or crossing a branch.
+     * Straight runs, rejected candidates and separate batches stay unchanged.
+     */
+    internal fun refineCurvedSatinRows(
+        rows: List<Rail>,
+        pitch: Float,
+        candidateAt: (V, V) -> Rail?,
+        centerSegmentSafe: (V, V) -> Boolean
+    ): List<Rail> {
+        require(pitch.isFinite() && pitch > 0f)
+        if (rows.size < 2) return rows
+        fun direction(r: Rail) = normalized(V(r.b.x - r.a.x, r.b.y - r.a.y))
+        fun grid(v: V) = V(v.x.roundToInt().toFloat(), v.y.roundToInt().toFloat())
+        fun dot(a: V, b: V) = a.x * b.x + a.y * b.y
+        fun side(a: V, b: V, p: V) =
+            (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+        fun crosses(a: Rail, b: Rail): Boolean {
+            val p = grid(a.a)
+            val q = grid(a.b)
+            val u = grid(b.a)
+            val v = grid(b.b)
+            return side(p, q, u) * side(p, q, v) <= 0f &&
+                side(u, v, p) * side(u, v, q) <= 0f
+        }
+        val minimum = max(2f, pitch * .5f)
+        val result = mutableListOf(rows.first())
+        rows.zipWithNext().forEach { (before, after) ->
+            val n1 = direction(before)
+            val n2 = direction(after)
+            if (n1 != null && n2 != null &&
+                dot(n1, n2) in .55f..0.985f &&
+                length(before.middle, after.middle) <= pitch * 1.5f) {
+                val da = length(grid(before.a), grid(after.a))
+                val db = length(grid(before.b), grid(after.b))
+                val outer = max(da, db)
+                // Keep sufficient room on the inner edge for BOTH new
+                // intervals on the machine grid (never a dense fan tip).
+                if (outer > pitch * 1.6f && minOf(da, db) >= minimum * 2f) {
+                    val center = V((before.middle.x + after.middle.x) * .5f,
+                        (before.middle.y + after.middle.y) * .5f)
+                    val normal = normalized(V(n1.x + n2.x, n1.y + n2.y))
+                    val candidate = normal?.let { candidateAt(center, it) }
+                    if (candidate != null) {
+                        val nc = direction(candidate)
+                        val distances = listOf(
+                            length(grid(before.a), grid(candidate.a)),
+                            length(grid(candidate.a), grid(after.a)),
+                            length(grid(before.b), grid(candidate.b)),
+                            length(grid(candidate.b), grid(after.b))
+                        )
+                        if (nc != null && dot(n1, nc) > .8f && dot(n2, nc) > .8f &&
+                            length(candidate.a, candidate.b) <= 60.01f &&
+                            length(candidate.a, candidate.b) <=
+                                max(length(before.a, before.b), length(after.a, after.b)) * 1.15f &&
+                            distances.all { it >= minimum && it < outer } &&
+                            !crosses(before, candidate) && !crosses(candidate, after) &&
+                            centerSegmentSafe(before.middle, candidate.middle) &&
+                            centerSegmentSafe(candidate.middle, after.middle)) {
+                            result += candidate
+                        }
+                    }
+                }
+            }
+            result += after
+        }
+        return result
+    }
+
+    /**
+     * Give a previously covered stroke ownership of a junction. A later
+     * transverse bar is redundant only if at least two earlier bars cross
+     * it at a substantially different angle AND their spacing covers its
+     * entire quantized length. Never delete a partially uncovered branch.
+     * Only compare different paths; ordinary curved columns and dots are
+     * not simplified by this pass.
+     */
+    internal fun partitionCoveredJunctions(
+        paths: List<List<Rail>>, pitch: Float
+    ): List<List<Rail>> {
+        require(pitch.isFinite() && pitch > 0f)
+        if (paths.size < 2) return paths
+        val radius = (pitch * .55f).coerceIn(1.5f, 3f)
+        val tile = 16f
+        val index = HashMap<Pair<Int, Int>, MutableList<Rail>>()
+        fun grid(v: V) = V(v.x.roundToInt().toFloat(), v.y.roundToInt().toFloat())
+        fun cell(v: Float) = floor(v / tile).toInt()
+        fun vector(r: Rail) = V(r.b.x - r.a.x, r.b.y - r.a.y)
+        fun cross(a: V, b: V) = a.x * b.y - a.y * b.x
+        fun minus(a: V, b: V) = V(a.x - b.x, a.y - b.y)
+        fun dot(a: V, b: V) = a.x * b.x + a.y * b.y
+        fun cells(r: Rail): Sequence<Pair<Int, Int>> = sequence {
+            for (x in cell(minOf(r.a.x, r.b.x) - radius)..cell(maxOf(r.a.x, r.b.x) + radius)) {
+                for (y in cell(minOf(r.a.y, r.b.y) - radius)..cell(maxOf(r.a.y, r.b.y) + radius)) {
+                    yield(x to y)
+                }
+            }
+        }
+        fun crossing(a: Rail, b: Rail): Boolean {
+            val u = vector(a)
+            val v = vector(b)
+            val determinant = cross(u, v)
+            // At least 30 degrees apart; parallel coverage is not a junction.
+            if (abs(determinant) < .5f * length(a.a, a.b) * length(b.a, b.b) ||
+                abs(determinant) < .001f) return false
+            val delta = minus(b.a, a.a)
+            val t = cross(delta, v) / determinant
+            val s = cross(delta, u) / determinant
+            return t in .001f..0.999f && s in .001f..0.999f
+        }
+        fun redundant(raw: Rail): Boolean {
+            val rail = Rail(grid(raw.a), grid(raw.b))
+            val width = length(rail.a, rail.b)
+            if (width < pitch * 2f || width > 61f) return false
+            val candidates = cells(rail).flatMap { index[it].orEmpty().asSequence() }
+                .distinct().toList()
+            if (candidates.count { crossing(rail, it) } < 2) return false
+            // Exact intervals of the candidate line inside each previous
+            // rail's spacing envelope (strip plus two rounded end caps).
+            // Unlike sparse sampling, the merged intervals must cover the
+            // WHOLE bar, including small gaps between earlier stitches.
+            val dir = V((rail.b.x - rail.a.x) / width,
+                (rail.b.y - rail.a.y) / width)
+            val intervals = mutableListOf<Pair<Float, Float>>()
+            fun add(lo: Float, hi: Float) {
+                val l = max(0f, lo)
+                val h = minOf(width, hi)
+                if (l <= h) intervals += l to h
+            }
+            for (other in candidates) {
+                for (endpoint in listOf(other.a, other.b)) {
+                    val delta = minus(endpoint, rail.a)
+                    val projection = dot(delta, dir)
+                    val perpendicular = cross(dir, delta)
+                    val square = radius * radius - perpendicular * perpendicular
+                    if (square >= 0f) {
+                        val extent = kotlin.math.sqrt(square)
+                        add(projection - extent, projection + extent)
+                    }
+                }
+                val axis = normalized(vector(other)) ?: continue
+                val otherLength = length(other.a, other.b)
+                var lo = 0f
+                var hi = width
+                fun constrain(offset: Float, slope: Float, low: Float, high: Float): Boolean {
+                    if (abs(slope) < .000001f) return offset in low..high
+                    val x = (low - offset) / slope
+                    val y = (high - offset) / slope
+                    lo = max(lo, minOf(x, y))
+                    hi = minOf(hi, maxOf(x, y))
+                    return lo <= hi
+                }
+                val base = minus(rail.a, other.a)
+                if (constrain(dot(base, axis), dot(dir, axis), 0f, otherLength) &&
+                    constrain(cross(axis, base), cross(axis, dir), -radius, radius)) {
+                    add(lo, hi)
+                }
+            }
+            var coveredTo = 0f
+            for ((lo, hi) in intervals.sortedBy { it.first }) {
+                if (lo > coveredTo + .001f) return false
+                coveredTo = max(coveredTo, hi)
+                if (coveredTo >= width - .001f) return true
+            }
+            return false
+        }
+        val output = mutableListOf<List<Rail>>()
+        for (path in paths) {
+            val accepted = mutableListOf<Rail>()
+            var batch = mutableListOf<Rail>()
+            for (rail in path) {
+                if (redundant(rail)) {
+                    if (batch.isNotEmpty()) output += batch
+                    batch = mutableListOf()
+                } else {
+                    batch += rail
+                    accepted += rail
+                }
+            }
+            if (batch.isNotEmpty()) output += batch
+            // Register only after finishing the whole path: no within-column
+            // pruning and no accidental connection across a removed row.
+            for (rail in accepted) {
+                val rounded = Rail(grid(rail.a), grid(rail.b))
+                for (key in cells(rounded)) index.getOrPut(key) { mutableListOf() } += rounded
+            }
+        }
+        return output
+    }
+
     internal fun planContours(
         contours: List<List<V>>,
         densityMm: Float,
@@ -647,7 +828,17 @@ internal object CleanRoomSatinEngine {
             val interpolated = resample(route, pitch)
             var batch = mutableListOf<Rail>()
             fun endBatch() {
-                if (batch.isNotEmpty()) result += batch
+                if (batch.isNotEmpty()) {
+                    result += refineCurvedSatinRows(batch, pitch, { center, normal ->
+                        // New bars must come from the original outline, never
+                        // from interpolated needle endpoints across a counter.
+                        val raw = exactVectorRail(contours, center, normal, 0f)
+                        if (raw != null &&
+                            rasterRailStaysInsideOutline(contours, raw.a, raw.b)) {
+                            exactVectorRail(contours, center, normal, pullMm * 10f)
+                        } else null
+                    }) { a, b -> rasterRailStaysInsideOutline(contours, a, b) }
+                }
                 batch = mutableListOf()
             }
             val rawRails = interpolated.mapIndexed { i, c ->
@@ -701,11 +892,16 @@ internal object CleanRoomSatinEngine {
             }
             endBatch()
         }
+        // The no-op partition may return the original list (e.g. one
+        // uninterrupted stem). Never clear that list before copying it.
+        val partitioned = partitionCoveredJunctions(result, pitch).toList()
+        result.clear()
+        result.addAll(partitioned)
         // Disconnected dot components of imported fonts can collapse to a
         // single skeleton pixel. Such a pixel creates only one Satin bar and
         // turns the dot into a thin dash. Refill only these small, *detached*
         // upper accents, keeping all other glyph paths and needle routing.
-        val restoredDots = buildDetachedDotRails(raster, densityMm, pullMm)
+        val restoredDots = buildDetachedDotRails(raster, densityMm, pullMm, contours)
         if (restoredDots.isNotEmpty()) {
             result.removeAll { path ->
                 val middle = path.firstOrNull()?.middle
@@ -869,8 +1065,11 @@ internal object CleanRoomSatinEngine {
     private fun buildDetachedDotRails(
         raster: Raster,
         densityMm: Float,
-        pullMm: Float
+        pullMm: Float,
+        contours: List<List<V>>
     ): List<DotRails> {
+        // Reuse exact non-zero winding intersections for horizontal rows.
+        val transposed = contours.map { ring -> ring.map { V(it.y, it.x) } }
         val visited = BooleanArray(raster.mask.size)
         val islands = mutableListOf<FilledIsland>()
         for (seed in raster.mask.indices) {
@@ -937,18 +1136,22 @@ internal object CleanRoomSatinEngine {
                     selected += filledRows.last()
                 }
                 val pullUnits = pullMm * 10f
-                val rails = selected.sorted().mapNotNull { y ->
-                    val occupied = (island.minX..island.maxX)
-                        .filter { x -> raster.inside(x, y) }
-                    if (occupied.isEmpty()) return@mapNotNull null
-                    // Every bar follows the original mask width at this row.
-                    val left = raster.left + occupied.first() * raster.step
-                    val right = raster.left + occupied.last() * raster.step
+                val islandLeft = raster.left + (island.minX - .5f) * raster.step
+                val islandRight = raster.left + (island.maxX + .5f) * raster.step
+                val rails = selected.sorted().flatMap { y ->
                     val atY = raster.top + y * raster.step
-                    Rail(
-                        V(left - raster.step * 0.45f - pullUnits, atY),
-                        V(right + raster.step * 0.45f + pullUnits, atY)
-                    )
+                    vectorSpansAtX(transposed, atY).mapNotNull { (left, right) ->
+                        // Do not include neighbouring marks or bridge gaps.
+                        if (right < islandLeft || left > islandRight ||
+                            (left + right) / 2f !in islandLeft..islandRight ||
+                            right - left < .55f) return@mapNotNull null
+                        val width = right - left
+                        // Limit compensation on tiny marks instead of
+                        // enlarging the raster pixel envelope first.
+                        val pull = minOf(pullUnits, width * .25f,
+                            max(0f, (60f - width) / 2f))
+                        Rail(V(left - pull, atY), V(right + pull, atY))
+                    }
                 }
                 if (rails.isEmpty()) return@mapNotNull null
                 DotRails(
@@ -1260,34 +1463,59 @@ internal object CleanRoomSatinEngine {
     internal fun exactVectorRail(
         contours: List<List<V>>, center: V, normal: V, pullUnits: Float
     ): Rail? {
-        var winding = 0
         val origin = center
-        var left = Float.POSITIVE_INFINITY
-        var right = Float.POSITIVE_INFINITY
+        // Project onto the transverse rail and its perpendicular. An
+        // intersection is a boundary only when the non-zero fill changes
+        // between occupied and empty. Overlapping cursive contours can
+        // contain internal edges that must not truncate the satin bar.
+        val crossings = ArrayList<Pair<Float, Int>>()
         for (ring in contours) {
             if (ring.size < 3) continue
             for (i in ring.indices) {
                 val a = ring[i]
                 val b = ring[(i + 1) % ring.size]
-                val ex = b.x - a.x
-                val ey = b.y - a.y
-                // Non-zero winding: reject centres inside a genuine letter
-                // counter, even when a raster sampling pixel is occupied.
-                val side = ex * (origin.y - a.y) - ey * (origin.x - a.x)
-                if (a.y <= origin.y && b.y > origin.y && side > 0f) winding++
-                if (a.y > origin.y && b.y <= origin.y && side < 0f) winding--
-                val det = normal.x * ey - normal.y * ex
-                if (kotlin.math.abs(det) < 1e-5f) continue
-                val px = a.x - origin.x
-                val py = a.y - origin.y
-                val t = (px * ey - py * ex) / det
-                val u = (px * normal.y - py * normal.x) / det
-                if (u < 0f || u >= 1f) continue
-                if (t > 0.01f && t < right) right = t
-                if (t < -0.01f && -t < left) left = -t
+                val ax = a.x - origin.x
+                val ay = a.y - origin.y
+                val bx = b.x - origin.x
+                val by = b.y - origin.y
+                val sa = normal.x * ay - normal.y * ax
+                val sb = normal.x * by - normal.y * bx
+                // Half-open intersection avoids counting a tangent vertex
+                // twice in the same direction.
+                if (!((sa <= 0f && sb > 0f) ||
+                        (sb <= 0f && sa > 0f))) continue
+                val f = -sa / (sb - sa)
+                val t = normal.x * (ax + (bx - ax) * f) +
+                    normal.y * (ay + (by - ay) * f)
+                if (t.isFinite()) crossings += t to if (sb > sa) 1 else -1
             }
         }
-        if (winding == 0 || !left.isFinite() || !right.isFinite()) return null
+        crossings.sortBy { it.first }
+        var winding = 0
+        var spanStart = Float.NaN
+        var left = Float.POSITIVE_INFINITY
+        var right = Float.POSITIVE_INFINITY
+        var i = 0
+        while (i < crossings.size) {
+            val t = crossings[i].first
+            val before = winding
+            // Coincident edges of touching glyphs cancel without creating
+            // an artificial seam. Do not merge real narrow empty intervals.
+            do {
+                winding += crossings[i].second
+                i++
+            } while (i < crossings.size &&
+                abs(crossings[i].first - t) <= .0001f)
+            if (before == 0 && winding != 0) spanStart = t
+            if (before != 0 && winding == 0 &&
+                spanStart.isFinite() && spanStart < -.01f && t > .01f) {
+                left = -spanStart
+                right = t
+                break
+            }
+        }
+        if (!left.isFinite() || !right.isFinite() ||
+            !insideOriginalVector(contours, origin)) return null
         // Wide genuine outlines need a bounded Satin bar, not a missing bar.
         // Endpoints are still clamped to the 6 mm machine safety envelope.
         // A large left/right mismatch at a cursive junction is evidence
@@ -1483,12 +1711,146 @@ internal object CleanRoomSatinEngine {
         )
     }
 
+    /**
+     * Cut floats longer than 5 mm between sewn blocks, with one short
+     * securing return along an existing stitch on each side. Never invent
+     * a connector across empty fabric or change the Satin rail sequence.
+     * If a safe securing segment is unavailable, leave the travel intact.
+     */
+    internal fun finishLongSatinTravel(
+        input: List<EmbroideryPoint>
+    ): List<EmbroideryPoint> {
+        val out = ArrayList<EmbroideryPoint>(input.size)
+        fun distance(a: EmbroideryPoint, b: EmbroideryPoint): Double =
+            hypot((b.xUnits - a.xUnits).toDouble(),
+                (b.yUnits - a.yUnits).toDouble())
+        fun lockPoint(anchor: EmbroideryPoint, toward: EmbroideryPoint): EmbroideryPoint? {
+            val d = distance(anchor, toward)
+            if (d < 3.0 || anchor.colorIndex != toward.colorIndex) return null
+            val fraction = minOf(4.0 / d, 1.0)
+            val point = anchor.copy(
+                xUnits = (anchor.xUnits + (toward.xUnits - anchor.xUnits) * fraction).roundToInt(),
+                yUnits = (anchor.yUnits + (toward.yUnits - anchor.yUnits) * fraction).roundToInt(),
+                command = StitchCommand.STITCH
+            )
+            return point.takeIf { distance(anchor, it) >= 2.5 }
+        }
+        var i = 0
+        while (i < input.size) {
+            val point = input[i]
+            if (point.command != StitchCommand.JUMP) {
+                out += point
+                i++
+                continue
+            }
+            val start = i
+            while (i < input.size && input[i].command == StitchCommand.JUMP) i++
+            val departure = input.getOrNull(start - 1)
+            val prior = input.getOrNull(start - 2)
+            val arrival = input[i - 1]
+            val next = input.getOrNull(i)
+            val canFinish = departure?.command == StitchCommand.STITCH &&
+                prior != null &&
+                (prior.command == StitchCommand.STITCH || prior.command == StitchCommand.JUMP) &&
+                next?.command == StitchCommand.STITCH &&
+                departure.colorIndex == arrival.colorIndex &&
+                (start until i).all { input[it].colorIndex == departure.colorIndex } &&
+                (start until i).any { distance(departure, input[it]) > 50.0 }
+            if (canFinish && departure != null && prior != null && next != null) {
+                val off = lockPoint(departure, prior)
+                val on = lockPoint(arrival, next)
+                if (off != null && on != null) {
+                    // An existing short A-B-A return is already a lock.
+                    val beforePrior = input.getOrNull(start - 3)
+                    val alreadyOff = beforePrior != null &&
+                        beforePrior.command == StitchCommand.STITCH &&
+                        prior.command == StitchCommand.STITCH &&
+                        beforePrior.colorIndex == departure.colorIndex &&
+                        beforePrior.xUnits == departure.xUnits &&
+                        beforePrior.yUnits == departure.yUnits &&
+                        distance(departure, prior) <= 8.0
+                    if (!alreadyOff) {
+                        out += off
+                        out += departure
+                    }
+                    out += departure.copy(command = StitchCommand.TRIM)
+                    for (j in start until i) out += input[j]
+                    val afterNext = input.getOrNull(i + 1)
+                    val alreadyOn = afterNext?.command == StitchCommand.STITCH &&
+                        afterNext.colorIndex == arrival.colorIndex &&
+                        afterNext.xUnits == arrival.xUnits &&
+                        afterNext.yUnits == arrival.yUnits &&
+                        distance(arrival, next) <= 8.0
+                    if (!alreadyOn) {
+                        out += on
+                        out += arrival.copy(command = StitchCommand.STITCH)
+                    }
+                    continue
+                }
+            }
+            for (j in start until i) out += input[j]
+        }
+        require(out.size <= EmbroideryStressPolicy.MAX_GENERATED_COMMANDS) {
+            "A fonte gerou pontos demais; tente menor altura ou outro estilo."
+        }
+        return out
+    }
+
+    internal fun canContinueSatinEdge(
+        contours: List<List<V>>, from: V, to: V, densityMm: Float
+    ): Boolean {
+        // Only extend the existing 0.8 mm threshold by the configured pitch.
+        // Check the actual 0.1 mm machine grid, not an unrounded float chord.
+        val a = V(from.x.roundToInt().toFloat(), from.y.roundToInt().toFloat())
+        val b = V(to.x.roundToInt().toFloat(), to.y.roundToInt().toFloat())
+        val limit = (densityMm * 10f + 2f).coerceIn(8f, 14f)
+        return length(a, b) <= limit &&
+            rasterRailStaysInsideOutline(contours, a, b)
+    }
+
+    // Only the turn from the current path's center run into its first
+    // reverse Satin rail. Never return over the whole finished coverage.
+    internal fun canSewUnderlayTurn(contours: List<List<V>>, from: V, to: V): Boolean {
+        val a = V(from.x.roundToInt().toFloat(), from.y.roundToInt().toFloat())
+        val b = V(to.x.roundToInt().toFloat(), to.y.roundToInt().toFloat())
+        return length(a, b) <= 30f && rasterRailStaysInsideOutline(contours, a, b)
+    }
+
+    /**
+     * Follow the actual satin centreline, not a chord across a curved stroke.
+     * Prefer the original five-rail stride, but shorten it at tight bends
+     * and holes. Reject the entire underlay if even the next rail centre
+     * cannot be reached safely on the quantized machine grid.
+     */
+    internal fun safeCenterRun(
+        rows: List<Rail>,
+        segmentSafe: (V, V) -> Boolean
+    ): List<V>? {
+        if (rows.size < 6) return null
+        val centers = rows.map { it.middle }
+        val route = mutableListOf(centers.first())
+        var index = 0
+        while (index < centers.lastIndex) {
+            val next = (minOf(index + 5, centers.lastIndex) downTo index + 1)
+                .firstOrNull { segmentSafe(centers[index], centers[it]) }
+                ?: return null
+            route += centers[next]
+            index = next
+        }
+        return route
+    }
+
     internal fun stitchPlannedGlyphForTest(
         planned: PlannedGlyph,
-        underlay: SatinUnderlayMode = SatinUnderlayMode.NONE
+        underlay: SatinUnderlayMode = SatinUnderlayMode.NONE,
+        continuousEdge: ((V, V) -> Boolean)? = null,
+        underlayTurn: ((V, V) -> Boolean)? = null,
+        centerRunSegment: ((V, V) -> Boolean)? = null
     ): List<EmbroideryPoint> {
         val points = mutableListOf<EmbroideryPoint>()
-        Stitcher(points).sewGlyph(planned.rails, underlay)
+        Stitcher(points).sewGlyph(planned.rails, underlay,
+            continuousEdge = continuousEdge, underlayTurn = underlayTurn,
+            centerRunSegment = centerRunSegment)
         return points
     }
 
@@ -1527,7 +1889,10 @@ internal object CleanRoomSatinEngine {
         fun sewGlyph(
             paths: List<List<Rail>>,
             underlay: SatinUnderlayMode,
-            forceJumpBetweenPaths: Boolean = false
+            forceJumpBetweenPaths: Boolean = false,
+            continuousEdge: ((V, V) -> Boolean)? = null,
+            underlayTurn: ((V, V) -> Boolean)? = null,
+            centerRunSegment: ((V, V) -> Boolean)? = null
         ) {
             var anchored = false
             paths.forEach { rows ->
@@ -1535,20 +1900,33 @@ internal object CleanRoomSatinEngine {
                 // Orientação já calculada pelo planejador de traços.
                 // Não inverter um ramo novamente por proximidade física.
                 val begin = rows.first().middle
-                val doUnderlay = underlay != SatinUnderlayMode.NONE && rows.size >= 6
-                if (doUnderlay) {
+                val centerRun = if (underlay != SatinUnderlayMode.NONE && rows.size >= 6) {
+                    if (centerRunSegment == null) {
+                        (rows.indices step 5).map { rows[it].middle } +
+                            rows.last().middle
+                    } else {
+                        safeCenterRun(rows, centerRunSegment)?.takeIf {
+                            // Do not leave a loose center run with no safe
+                            // connection into its reverse satin coverage.
+                            underlayTurn?.invoke(it.last(), rows.last().a) == true
+                        }
+                    }
+                } else null
+                val doUnderlay = centerRun != null
+                if (centerRun != null) {
                     jump(begin)
-                    // One center run, then satin in reverse without
-                    // retracing the center back to the start.
-                    for (index in rows.indices step 5) sew(rows[index].middle)
-                    sew(rows.last().middle)
+                    centerRun.forEach { sew(it) }
                 }
                 val cover = if (doUnderlay) rows.asReversed() else rows
                 val entry = cover.first().a
                 val lastPos = needle
                 // Caminhos distintos de fonte cursiva não devem criar
                 // costura de ligação nem quando as bordas quase se tocam.
-                if (forceJumpBetweenPaths || lastPos == null ||
+                val safeTurn = doUnderlay && lastPos != null &&
+                    underlayTurn?.invoke(lastPos, entry) == true
+                if (safeTurn) {
+                    sew(entry)
+                } else if (forceJumpBetweenPaths || lastPos == null ||
                     length(lastPos, entry) > 4f
                 ) jump(entry) else sew(entry)
                 if (!anchored) {
@@ -1568,7 +1946,10 @@ internal object CleanRoomSatinEngine {
                     val entry = if (index % 2 == 0) rail.a else rail.b
                     val exit = if (index % 2 == 0) rail.b else rail.a
                     val position = needle
-                    if (position == null || length(position, entry) > 8f) {
+                    val safeExtendedEdge = index > 0 && position != null &&
+                        length(position, entry) > 8f &&
+                        continuousEdge?.invoke(position, entry) == true
+                    if (position == null || (length(position, entry) > 8f && !safeExtendedEdge)) {
                         // Nunca criar uma costura de ligação através de
                         // vazados ou entre partes desconectadas.
                         jump(entry)
