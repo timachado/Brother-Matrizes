@@ -1122,4 +1122,39 @@ class CleanRoomSatinEngineTest {
             underlayTurn = { _, _ -> true })
         assertEquals(old, improved)
     }
+
+    @Test
+    fun contextualFillUsesExactIntervalsEvenWhenRasterMergesNarrowCounter() {
+        val outer = rectangle(0f, 0f, 80f, 40f)
+        val counter = rectangle(10f, 19.2f, 60f, .8f).reversed()
+        val contours = listOf(outer, counter)
+        val result = CleanRoomSatinEngine.planContextualFill(contours, .4f)
+        val interior = result.rails.flatten().filter { it.middle.x in 12f..68f }
+        assertTrue(interior.isNotEmpty())
+        assertTrue(interior.any { it.b.y <= 19.201f })
+        assertTrue(interior.any { it.a.y >= 19.999f })
+        assertTrue("A máscara não pode fechar o vazado vetorial fino.",
+            interior.none { it.a.y < 19.5f && it.b.y > 19.5f })
+    }
+
+    @Test
+    fun detachedDiamondMarkUsesVectorEdgesRatherThanRasterEnvelope() {
+        val diamond = listOf(
+            CleanRoomSatinEngine.V(10f, -32f),
+            CleanRoomSatinEngine.V(18f, -24f),
+            CleanRoomSatinEngine.V(10f, -16f),
+            CleanRoomSatinEngine.V(2f, -24f)
+        )
+        val plan = CleanRoomSatinEngine.planContours(
+            listOf(rectangle(0f, 0f, 20f, 92f), diamond),
+            densityMm = .3f, pullMm = 0f)
+        val mark = plan.rails.flatten().filter { it.middle.y < -15f }
+        assertTrue(mark.size >= 3)
+        assertTrue("O pingo mantém as bordas inclinadas do vetor.",
+            mark.all { r ->
+                val radius = 8f - kotlin.math.abs(r.middle.y + 24f)
+                r.a.x >= 10f - radius - .02f &&
+                    r.b.x <= 10f + radius + .02f
+            })
+    }
 }
