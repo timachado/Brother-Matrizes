@@ -414,9 +414,7 @@ internal object CleanRoomSatinEngine {
         val maxBarUnits = 60f
         val active = mutableListOf<MutableList<Rail>>()
         val completed = mutableListOf<List<Rail>>()
-        data class Section(
-            val top: Int, val bottom: Int, val railTop: Float, val railBottom: Float
-        )
+        data class Section(val top: Float, val bottom: Float)
         var oldRanges = emptyList<Section>()
 
         fun endTracks() {
@@ -426,39 +424,17 @@ internal object CleanRoomSatinEngine {
         }
         for (x in 1 until raster.width - 1 step colPitch) {
             val atX = raster.left + x * raster.step
-            val vectorSpans = vectorSpansAtX(contours, atX)
+            // Raster defines the bounded sampling grid only. Never replace
+            // multiple exact vector intervals (or an empty interval) with
+            // a raster band: that closes narrow counters and roughens edges.
             val next = ArrayList<Section>()
-            var y = 1
-            while (y < raster.height - 1) {
-                if (!raster.inside(x, y)) { y++; continue }
-                val top = y
-                while (y < raster.height - 1 && raster.inside(x, y)) y++
-                val bottom = y - 1
-                if (bottom < top) continue
-                val maskTop = raster.top + (top - 0.3f) * raster.step
-                val maskBottom = raster.top + (bottom + 0.3f) * raster.step
-                // Multiple outline spans in the same raster band indicate
-                // a real narrow counter. Never close it with one long rail.
-                val touching = vectorSpans.filter { (low, high) ->
-                    high >= maskTop - raster.step &&
-                        low <= maskBottom + raster.step
-                }
-                val exact = touching.singleOrNull()
-                val railTop = exact?.first ?: maskTop
-                val railBottom = exact?.second ?: maskBottom
-                val sectionLength = (railBottom - railTop).coerceAtLeast(0f)
-                val pieces = max(1, ceil(sectionLength / maxBarUnits).toInt())
+            for ((top, bottom) in vectorSpansAtX(contours, atX)) {
+                val width = bottom - top
+                if (width < 0.55f) continue
+                val pieces = max(1, ceil(width / maxBarUnits).toInt())
                 for (piece in 0 until pieces) {
-                    val a = top + ((bottom - top + 1) * piece) / pieces
-                    val b = top + ((bottom - top + 1) * (piece + 1)) /
-                        pieces - 1
-                    if (a <= b) {
-                        next += Section(
-                            a, b,
-                            railTop + sectionLength * piece / pieces,
-                            railTop + sectionLength * (piece + 1) / pieces
-                        )
-                    }
+                    next += Section(top + width * piece / pieces,
+                        top + width * (piece + 1) / pieces)
                 }
             }
             // Spans in consecutive columns belong to one satin track only
@@ -484,8 +460,8 @@ internal object CleanRoomSatinEngine {
                     matchedOld += match
                     active[match]
                 }
-                val yTop = section.railTop
-                val yBottom = section.railBottom
+                val yTop = section.top
+                val yBottom = section.bottom
                 if (yBottom - yTop >= 0.55f) {
                     track += Rail(V(atX, yTop), V(atX, yBottom))
                 }
@@ -716,7 +692,7 @@ internal object CleanRoomSatinEngine {
         // single skeleton pixel. Such a pixel creates only one Satin bar and
         // turns the dot into a thin dash. Refill only these small, *detached*
         // upper accents, keeping all other glyph paths and needle routing.
-        val restoredDots = buildDetachedDotRails(raster, densityMm, pullMm)
+        val restoredDots = buildDetachedDotRails(raster, densityMm, pullMm, contours)
         if (restoredDots.isNotEmpty()) {
             result.removeAll { path ->
                 val middle = path.firstOrNull()?.middle
@@ -880,8 +856,11 @@ internal object CleanRoomSatinEngine {
     private fun buildDetachedDotRails(
         raster: Raster,
         densityMm: Float,
-        pullMm: Float
+        pullMm: Float,
+        contours: List<List<V>>
     ): List<DotRails> {
+        // Reuse exact non-zero winding intersections for horizontal rows.
+        val transposed = contours.map { ring -> ring.map { V(it.y, it.x) } }
         val visited = BooleanArray(raster.mask.size)
         val islands = mutableListOf<FilledIsland>()
         for (seed in raster.mask.indices) {
@@ -948,18 +927,22 @@ internal object CleanRoomSatinEngine {
                     selected += filledRows.last()
                 }
                 val pullUnits = pullMm * 10f
-                val rails = selected.sorted().mapNotNull { y ->
-                    val occupied = (island.minX..island.maxX)
-                        .filter { x -> raster.inside(x, y) }
-                    if (occupied.isEmpty()) return@mapNotNull null
-                    // Every bar follows the original mask width at this row.
-                    val left = raster.left + occupied.first() * raster.step
-                    val right = raster.left + occupied.last() * raster.step
+                val islandLeft = raster.left + (island.minX - .5f) * raster.step
+                val islandRight = raster.left + (island.maxX + .5f) * raster.step
+                val rails = selected.sorted().flatMap { y ->
                     val atY = raster.top + y * raster.step
-                    Rail(
-                        V(left - raster.step * 0.45f - pullUnits, atY),
-                        V(right + raster.step * 0.45f + pullUnits, atY)
-                    )
+                    vectorSpansAtX(transposed, atY).mapNotNull { (left, right) ->
+                        // Do not include neighbouring marks or bridge gaps.
+                        if (right < islandLeft || left > islandRight ||
+                            (left + right) / 2f !in islandLeft..islandRight ||
+                            right - left < .55f) return@mapNotNull null
+                        val width = right - left
+                        // Limit compensation on tiny marks instead of
+                        // enlarging the raster pixel envelope first.
+                        val pull = minOf(pullUnits, width * .25f,
+                            max(0f, (60f - width) / 2f))
+                        Rail(V(left - pull, atY), V(right + pull, atY))
+                    }
                 }
                 if (rails.isEmpty()) return@mapNotNull null
                 DotRails(
