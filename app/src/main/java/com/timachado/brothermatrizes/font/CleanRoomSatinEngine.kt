@@ -227,7 +227,7 @@ internal object CleanRoomSatinEngine {
         val firstAttempt = runCatching {
             buildStitches(useVectorColumnFill = false).also { verifySilhouette(it) }
         }
-        val points = firstAttempt.getOrElse { primaryError ->
+        val coveragePoints = firstAttempt.getOrElse { primaryError ->
             val safeAlternative = runCatching {
                 buildStitches(useVectorColumnFill = true).also { verifySilhouette(it) }
             }
@@ -244,6 +244,9 @@ internal object CleanRoomSatinEngine {
                 )
             }
         }
+        // The imported Satin sequence bypasses MachineFinishing. Finish only
+        // long, disconnected travel here; do not run a second global lock pass.
+        val points = finishLongSatinTravel(coveragePoints).toMutableList()
         val last = points.last()
         points.add(last.copy(command = StitchCommand.END))
         val coords = points.filter { it.command != StitchCommand.END }
@@ -1481,6 +1484,91 @@ internal object CleanRoomSatinEngine {
             V(effectiveCenter.x + normal.x * (b + safePull) * scale,
                 effectiveCenter.y + normal.y * (b + safePull) * scale)
         )
+    }
+
+    /**
+     * Cut floats longer than 5 mm between sewn blocks, with one short
+     * securing return along an existing stitch on each side. Never invent
+     * a connector across empty fabric or change the Satin rail sequence.
+     * If a safe securing segment is unavailable, leave the travel intact.
+     */
+    internal fun finishLongSatinTravel(
+        input: List<EmbroideryPoint>
+    ): List<EmbroideryPoint> {
+        val out = ArrayList<EmbroideryPoint>(input.size)
+        fun distance(a: EmbroideryPoint, b: EmbroideryPoint): Double =
+            hypot((b.xUnits - a.xUnits).toDouble(),
+                (b.yUnits - a.yUnits).toDouble())
+        fun lockPoint(anchor: EmbroideryPoint, toward: EmbroideryPoint): EmbroideryPoint? {
+            val d = distance(anchor, toward)
+            if (d < 3.0 || anchor.colorIndex != toward.colorIndex) return null
+            val fraction = minOf(4.0 / d, 1.0)
+            val point = anchor.copy(
+                xUnits = (anchor.xUnits + (toward.xUnits - anchor.xUnits) * fraction).roundToInt(),
+                yUnits = (anchor.yUnits + (toward.yUnits - anchor.yUnits) * fraction).roundToInt(),
+                command = StitchCommand.STITCH
+            )
+            return point.takeIf { distance(anchor, it) >= 2.5 }
+        }
+        var i = 0
+        while (i < input.size) {
+            val point = input[i]
+            if (point.command != StitchCommand.JUMP) {
+                out += point
+                i++
+                continue
+            }
+            val start = i
+            while (i < input.size && input[i].command == StitchCommand.JUMP) i++
+            val departure = input.getOrNull(start - 1)
+            val prior = input.getOrNull(start - 2)
+            val arrival = input[i - 1]
+            val next = input.getOrNull(i)
+            val canFinish = departure?.command == StitchCommand.STITCH &&
+                prior != null &&
+                (prior.command == StitchCommand.STITCH || prior.command == StitchCommand.JUMP) &&
+                next?.command == StitchCommand.STITCH &&
+                departure.colorIndex == arrival.colorIndex &&
+                (start until i).all { input[it].colorIndex == departure.colorIndex } &&
+                (start until i).any { distance(departure, input[it]) > 50.0 }
+            if (canFinish && departure != null && prior != null && next != null) {
+                val off = lockPoint(departure, prior)
+                val on = lockPoint(arrival, next)
+                if (off != null && on != null) {
+                    // An existing short A-B-A return is already a lock.
+                    val beforePrior = input.getOrNull(start - 3)
+                    val alreadyOff = beforePrior != null &&
+                        beforePrior.command == StitchCommand.STITCH &&
+                        prior.command == StitchCommand.STITCH &&
+                        beforePrior.colorIndex == departure.colorIndex &&
+                        beforePrior.xUnits == departure.xUnits &&
+                        beforePrior.yUnits == departure.yUnits &&
+                        distance(departure, prior) <= 8.0
+                    if (!alreadyOff) {
+                        out += off
+                        out += departure
+                    }
+                    out += departure.copy(command = StitchCommand.TRIM)
+                    for (j in start until i) out += input[j]
+                    val afterNext = input.getOrNull(i + 1)
+                    val alreadyOn = afterNext?.command == StitchCommand.STITCH &&
+                        afterNext.colorIndex == arrival.colorIndex &&
+                        afterNext.xUnits == arrival.xUnits &&
+                        afterNext.yUnits == arrival.yUnits &&
+                        distance(arrival, next) <= 8.0
+                    if (!alreadyOn) {
+                        out += on
+                        out += arrival.copy(command = StitchCommand.STITCH)
+                    }
+                    continue
+                }
+            }
+            for (j in start until i) out += input[j]
+        }
+        require(out.size <= EmbroideryStressPolicy.MAX_GENERATED_COMMANDS) {
+            "A fonte gerou pontos demais; tente menor altura ou outro estilo."
+        }
+        return out
     }
 
     internal fun stitchPlannedGlyphForTest(
