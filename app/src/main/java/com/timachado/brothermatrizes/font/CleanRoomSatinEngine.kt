@@ -650,6 +650,101 @@ internal object CleanRoomSatinEngine {
         return result
     }
 
+    /**
+     * Give a previously covered stroke ownership of a junction. A later
+     * transverse bar is redundant only if at least two earlier bars cross
+     * it at a substantially different angle AND their spacing covers its
+     * entire quantized length. Never delete a partially uncovered branch.
+     * Only compare different paths; ordinary curved columns and dots are
+     * not simplified by this pass.
+     */
+    internal fun partitionCoveredJunctions(
+        paths: List<List<Rail>>, pitch: Float
+    ): List<List<Rail>> {
+        require(pitch.isFinite() && pitch > 0f)
+        if (paths.size < 2) return paths
+        val radius = (pitch * .55f).coerceIn(1.5f, 3f)
+        val tile = 16f
+        val index = HashMap<Pair<Int, Int>, MutableList<Rail>>()
+        fun grid(v: V) = V(v.x.roundToInt().toFloat(), v.y.roundToInt().toFloat())
+        fun cell(v: Float) = floor(v / tile).toInt()
+        fun vector(r: Rail) = V(r.b.x - r.a.x, r.b.y - r.a.y)
+        fun cross(a: V, b: V) = a.x * b.y - a.y * b.x
+        fun minus(a: V, b: V) = V(a.x - b.x, a.y - b.y)
+        fun dot(a: V, b: V) = a.x * b.x + a.y * b.y
+        fun cells(r: Rail): Sequence<Pair<Int, Int>> = sequence {
+            for (x in cell(minOf(r.a.x, r.b.x) - radius)..cell(maxOf(r.a.x, r.b.x) + radius)) {
+                for (y in cell(minOf(r.a.y, r.b.y) - radius)..cell(maxOf(r.a.y, r.b.y) + radius)) {
+                    yield(x to y)
+                }
+            }
+        }
+        fun distanceToSegment(p: V, r: Rail): Float {
+            val d = vector(r)
+            val len2 = dot(d, d)
+            if (len2 < .01f) return length(p, r.a)
+            val t = (dot(minus(p, r.a), d) / len2).coerceIn(0f, 1f)
+            return length(p, V(r.a.x + d.x * t, r.a.y + d.y * t))
+        }
+        fun crossing(a: Rail, b: Rail): Boolean {
+            val u = vector(a)
+            val v = vector(b)
+            val determinant = cross(u, v)
+            // At least 30 degrees apart; parallel coverage is not a junction.
+            if (abs(determinant) < .5f * length(a.a, a.b) * length(b.a, b.b) ||
+                abs(determinant) < .001f) return false
+            val delta = minus(b.a, a.a)
+            val t = cross(delta, v) / determinant
+            val s = cross(delta, u) / determinant
+            return t in .001f..0.999f && s in .001f..0.999f
+        }
+        fun redundant(raw: Rail): Boolean {
+            val rail = Rail(grid(raw.a), grid(raw.b))
+            val width = length(rail.a, rail.b)
+            if (width < pitch * 2f || width > 61f) return false
+            val candidates = cells(rail).flatMap { index[it].orEmpty().asSequence() }
+                .distinct().filter { crossing(rail, it) }.toList()
+            if (candidates.size < 2) return false
+            // 0.25 mm or finer sampling; reserve half a sample step so
+            // even the unsampled interval is within the coverage envelope.
+            val count = ceil(width / minOf(2.5f, radius)).toInt().coerceAtLeast(1)
+            val limit = radius - width / count * .5f
+            if (limit <= 0f) return false
+            return (0..count).all { i ->
+                val t = i.toFloat() / count
+                val p = V(rail.a.x + (rail.b.x - rail.a.x) * t,
+                    rail.a.y + (rail.b.y - rail.a.y) * t)
+                // Include nearby end bars of the same already-owned area:
+                // endpoints need not cross in their interiors.
+                index[cell(p.x) to cell(p.y)].orEmpty().any {
+                    distanceToSegment(p, it) <= limit
+                }
+            }
+        }
+        val output = mutableListOf<List<Rail>>()
+        for (path in paths) {
+            val accepted = mutableListOf<Rail>()
+            var batch = mutableListOf<Rail>()
+            for (rail in path) {
+                if (redundant(rail)) {
+                    if (batch.isNotEmpty()) output += batch
+                    batch = mutableListOf()
+                } else {
+                    batch += rail
+                    accepted += rail
+                }
+            }
+            if (batch.isNotEmpty()) output += batch
+            // Register only after finishing the whole path: no within-column
+            // pruning and no accidental connection across a removed row.
+            for (rail in accepted) {
+                val rounded = Rail(grid(rail.a), grid(rail.b))
+                for (key in cells(rounded)) index.getOrPut(key) { mutableListOf() } += rounded
+            }
+        }
+        return output
+    }
+
     internal fun planContours(
         contours: List<List<V>>,
         densityMm: Float,
@@ -771,6 +866,9 @@ internal object CleanRoomSatinEngine {
             }
             endBatch()
         }
+        val partitioned = partitionCoveredJunctions(result, pitch)
+        result.clear()
+        result.addAll(partitioned)
         // Disconnected dot components of imported fonts can collapse to a
         // single skeleton pixel. Such a pixel creates only one Satin bar and
         // turns the dot into a thin dash. Refill only these small, *detached*
