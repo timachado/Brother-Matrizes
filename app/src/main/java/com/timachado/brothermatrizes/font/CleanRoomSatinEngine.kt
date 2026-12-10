@@ -194,9 +194,8 @@ internal object CleanRoomSatinEngine {
                 }
                 stitcher.sewGlyph(
                     paths = plan.rails,
-                    underlay = if (useVectorColumnFill ||
-                        outlines.contextualShapingPreserved
-                    ) SatinUnderlayMode.NONE else options.satinUnderlayMode,
+                    underlay = if (useVectorColumnFill)
+                        SatinUnderlayMode.NONE else options.satinUnderlayMode,
                     forceJumpBetweenPaths =
                         useVectorColumnFill || outlines.contextualShapingPreserved,
                     // Only allow a longer edge transition when the actual
@@ -205,6 +204,9 @@ internal object CleanRoomSatinEngine {
                         canContinueSatinEdge(contours, from, to, options.satinDensityMm)
                     },
                     underlayTurn = { from, to ->
+                        canSewUnderlayTurn(contours, from, to)
+                    },
+                    centerRunSegment = { from, to ->
                         canSewUnderlayTurn(contours, from, to)
                     }
                 )
@@ -1582,15 +1584,41 @@ internal object CleanRoomSatinEngine {
         return length(a, b) <= 30f && rasterRailStaysInsideOutline(contours, a, b)
     }
 
+    /**
+     * Follow the actual satin centreline, not a chord across a curved stroke.
+     * Prefer the original five-rail stride, but shorten it at tight bends
+     * and holes. Reject the entire underlay if even the next rail centre
+     * cannot be reached safely on the quantized machine grid.
+     */
+    internal fun safeCenterRun(
+        rows: List<Rail>,
+        segmentSafe: (V, V) -> Boolean
+    ): List<V>? {
+        if (rows.size < 6) return null
+        val centers = rows.map { it.middle }
+        val route = mutableListOf(centers.first())
+        var index = 0
+        while (index < centers.lastIndex) {
+            val next = (minOf(index + 5, centers.lastIndex) downTo index + 1)
+                .firstOrNull { segmentSafe(centers[index], centers[it]) }
+                ?: return null
+            route += centers[next]
+            index = next
+        }
+        return route
+    }
+
     internal fun stitchPlannedGlyphForTest(
         planned: PlannedGlyph,
         underlay: SatinUnderlayMode = SatinUnderlayMode.NONE,
         continuousEdge: ((V, V) -> Boolean)? = null,
-        underlayTurn: ((V, V) -> Boolean)? = null
+        underlayTurn: ((V, V) -> Boolean)? = null,
+        centerRunSegment: ((V, V) -> Boolean)? = null
     ): List<EmbroideryPoint> {
         val points = mutableListOf<EmbroideryPoint>()
         Stitcher(points).sewGlyph(planned.rails, underlay,
-            continuousEdge = continuousEdge, underlayTurn = underlayTurn)
+            continuousEdge = continuousEdge, underlayTurn = underlayTurn,
+            centerRunSegment = centerRunSegment)
         return points
     }
 
@@ -1631,7 +1659,8 @@ internal object CleanRoomSatinEngine {
             underlay: SatinUnderlayMode,
             forceJumpBetweenPaths: Boolean = false,
             continuousEdge: ((V, V) -> Boolean)? = null,
-            underlayTurn: ((V, V) -> Boolean)? = null
+            underlayTurn: ((V, V) -> Boolean)? = null,
+            centerRunSegment: ((V, V) -> Boolean)? = null
         ) {
             var anchored = false
             paths.forEach { rows ->
@@ -1639,13 +1668,22 @@ internal object CleanRoomSatinEngine {
                 // Orientação já calculada pelo planejador de traços.
                 // Não inverter um ramo novamente por proximidade física.
                 val begin = rows.first().middle
-                val doUnderlay = underlay != SatinUnderlayMode.NONE && rows.size >= 6
-                if (doUnderlay) {
+                val centerRun = if (underlay != SatinUnderlayMode.NONE && rows.size >= 6) {
+                    if (centerRunSegment == null) {
+                        (rows.indices step 5).map { rows[it].middle } +
+                            rows.last().middle
+                    } else {
+                        safeCenterRun(rows, centerRunSegment)?.takeIf {
+                            // Do not leave a loose center run with no safe
+                            // connection into its reverse satin coverage.
+                            underlayTurn?.invoke(it.last(), rows.last().a) == true
+                        }
+                    }
+                } else null
+                val doUnderlay = centerRun != null
+                if (centerRun != null) {
                     jump(begin)
-                    // One center run, then satin in reverse without
-                    // retracing the center back to the start.
-                    for (index in rows.indices step 5) sew(rows[index].middle)
-                    sew(rows.last().middle)
+                    centerRun.forEach { sew(it) }
                 }
                 val cover = if (doUnderlay) rows.asReversed() else rows
                 val entry = cover.first().a
