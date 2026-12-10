@@ -1,5 +1,6 @@
 package com.timachado.brothermatrizes.font
 
+import com.timachado.brothermatrizes.core.embroidery.EmbroideryPoint
 import com.timachado.brothermatrizes.core.embroidery.SatinUnderlayMode
 import com.timachado.brothermatrizes.core.embroidery.StitchCommand
 import org.junit.Assert.assertEquals
@@ -972,5 +973,48 @@ class CleanRoomSatinEngineTest {
             "O underlay nao pode duplicar o preenchimento completo.",
             underlayStitches < plainStitches * 1.5f
         )
+    }
+
+    @Test
+    fun longSatinTravelGetsOneCutAndLocalLocksWithoutChangingRails() {
+        fun p(x: Int, cmd: StitchCommand) = EmbroideryPoint(x, 0, cmd, 0)
+        val source = listOf(
+            p(0, StitchCommand.JUMP), p(20, StitchCommand.STITCH),
+            p(50, StitchCommand.JUMP), p(100, StitchCommand.JUMP),
+            p(120, StitchCommand.STITCH), p(130, StitchCommand.STITCH)
+        )
+        val result = CleanRoomSatinEngine.finishLongSatinTravel(source)
+        assertEquals(listOf(
+            source[0], source[1], p(16, StitchCommand.STITCH), source[1],
+            p(20, StitchCommand.TRIM), source[2], source[3],
+            p(104, StitchCommand.STITCH), p(100, StitchCommand.STITCH),
+            source[4], source[5]
+        ), result)
+        assertEquals(result, CleanRoomSatinEngine.finishLongSatinTravel(result))
+    }
+
+    @Test
+    fun shortTravelAndUnsafeAnchorsRemainUnchanged() {
+        fun p(x: Int, cmd: StitchCommand) = EmbroideryPoint(x, 0, cmd, 0)
+        val short = listOf(p(0, StitchCommand.JUMP), p(20, StitchCommand.STITCH),
+            p(70, StitchCommand.JUMP), p(90, StitchCommand.STITCH))
+        val unsafe = listOf(p(0, StitchCommand.JUMP), p(1, StitchCommand.STITCH),
+            p(100, StitchCommand.JUMP), p(120, StitchCommand.STITCH))
+        val initial = listOf(p(100, StitchCommand.JUMP), p(120, StitchCommand.STITCH))
+        listOf(short, unsafe, initial).forEach {
+            assertEquals(it, CleanRoomSatinEngine.finishLongSatinTravel(it))
+        }
+    }
+
+    @Test
+    fun existingShortLocksAreNotDuplicatedAtLongTravel() {
+        fun p(x: Int, cmd: StitchCommand) = EmbroideryPoint(x, 0, cmd, 0)
+        val source = listOf(p(0, StitchCommand.JUMP), p(20, StitchCommand.STITCH),
+            p(16, StitchCommand.STITCH), p(20, StitchCommand.STITCH),
+            p(100, StitchCommand.JUMP), p(104, StitchCommand.STITCH),
+            p(100, StitchCommand.STITCH), p(120, StitchCommand.STITCH))
+        val result = CleanRoomSatinEngine.finishLongSatinTravel(source)
+        assertEquals(1, result.count { it.command == StitchCommand.TRIM })
+        assertEquals(source, result.filter { it.command != StitchCommand.TRIM })
     }
 }
