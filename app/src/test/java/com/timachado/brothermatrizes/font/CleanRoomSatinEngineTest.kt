@@ -1157,4 +1157,68 @@ class CleanRoomSatinEngineTest {
                     r.b.x <= 10f + radius + .02f
             })
     }
+
+    @Test
+    fun centerRunShortensStrideToFollowCurvedStroke() {
+        val centers = (0..8).map { i ->
+            val x = i * 4f
+            CleanRoomSatinEngine.V(x, if (i <= 4) x else 32f - x)
+        }
+        val rows = centers.map { c ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(c.x, c.y - 1f),
+                CleanRoomSatinEngine.V(c.x, c.y + 1f))
+        }
+        // At the bend, a shortcut may cross empty fabric. Only allow
+        // chords entirely on one side of the apex in this fixture.
+        val route = CleanRoomSatinEngine.safeCenterRun(rows) { a, b ->
+            (a.x <= 16f && b.x <= 16f) ||
+                (a.x >= 16f && b.x >= 16f)
+        }
+        assertNotNull(route)
+        assertEquals(listOf(centers.first(), centers[4], centers.last()), route)
+    }
+
+    @Test
+    fun guardedCenterRunRejectsCounterWithoutChangingCover() {
+        val rails = (0..5).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(i * 4f, 0f),
+                CleanRoomSatinEngine.V(i * 4f, 20f))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 6, 0)
+        val contours = listOf(rectangle(-2f, -2f, 24f, 24f),
+            rectangle(9f, 8f, 2f, 4f).reversed())
+        val guard = { a: CleanRoomSatinEngine.V, b: CleanRoomSatinEngine.V ->
+            CleanRoomSatinEngine.canSewUnderlayTurn(contours, a, b)
+        }
+        assertNull(CleanRoomSatinEngine.safeCenterRun(rails, guard))
+        val baseline = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph)
+        val actual = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            underlay = SatinUnderlayMode.CENTER,
+            underlayTurn = guard, centerRunSegment = guard)
+        assertEquals(baseline, actual)
+    }
+
+    @Test
+    fun guardedCenterRunKeepsSingleReverseSatinCoverage() {
+        val rails = (0..5).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(i * 4f, 0f),
+                CleanRoomSatinEngine.V(i * 4f, 20f))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 6, 0)
+        val contours = listOf(rectangle(-2f, -2f, 24f, 24f))
+        val guard = { a: CleanRoomSatinEngine.V, b: CleanRoomSatinEngine.V ->
+            CleanRoomSatinEngine.canSewUnderlayTurn(contours, a, b)
+        }
+        val actual = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            underlay = SatinUnderlayMode.CENTER,
+            underlayTurn = guard, centerRunSegment = guard)
+        assertEquals(1, actual.count { it.command == StitchCommand.JUMP })
+        assertEquals(6, actual.zipWithNext().count { (a, b) ->
+            b.command == StitchCommand.STITCH && a.xUnits == b.xUnits &&
+                kotlin.math.abs(a.yUnits - b.yUnits) == 20
+        })
+    }
 }
