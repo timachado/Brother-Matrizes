@@ -1337,34 +1337,59 @@ internal object CleanRoomSatinEngine {
     internal fun exactVectorRail(
         contours: List<List<V>>, center: V, normal: V, pullUnits: Float
     ): Rail? {
-        var winding = 0
         val origin = center
-        var left = Float.POSITIVE_INFINITY
-        var right = Float.POSITIVE_INFINITY
+        // Project onto the transverse rail and its perpendicular. An
+        // intersection is a boundary only when the non-zero fill changes
+        // between occupied and empty. Overlapping cursive contours can
+        // contain internal edges that must not truncate the satin bar.
+        val crossings = ArrayList<Pair<Float, Int>>()
         for (ring in contours) {
             if (ring.size < 3) continue
             for (i in ring.indices) {
                 val a = ring[i]
                 val b = ring[(i + 1) % ring.size]
-                val ex = b.x - a.x
-                val ey = b.y - a.y
-                // Non-zero winding: reject centres inside a genuine letter
-                // counter, even when a raster sampling pixel is occupied.
-                val side = ex * (origin.y - a.y) - ey * (origin.x - a.x)
-                if (a.y <= origin.y && b.y > origin.y && side > 0f) winding++
-                if (a.y > origin.y && b.y <= origin.y && side < 0f) winding--
-                val det = normal.x * ey - normal.y * ex
-                if (kotlin.math.abs(det) < 1e-5f) continue
-                val px = a.x - origin.x
-                val py = a.y - origin.y
-                val t = (px * ey - py * ex) / det
-                val u = (px * normal.y - py * normal.x) / det
-                if (u < 0f || u >= 1f) continue
-                if (t > 0.01f && t < right) right = t
-                if (t < -0.01f && -t < left) left = -t
+                val ax = a.x - origin.x
+                val ay = a.y - origin.y
+                val bx = b.x - origin.x
+                val by = b.y - origin.y
+                val sa = normal.x * ay - normal.y * ax
+                val sb = normal.x * by - normal.y * bx
+                // Half-open intersection avoids counting a tangent vertex
+                // twice in the same direction.
+                if (!((sa <= 0f && sb > 0f) ||
+                        (sb <= 0f && sa > 0f))) continue
+                val f = -sa / (sb - sa)
+                val t = normal.x * (ax + (bx - ax) * f) +
+                    normal.y * (ay + (by - ay) * f)
+                if (t.isFinite()) crossings += t to if (sb > sa) 1 else -1
             }
         }
-        if (winding == 0 || !left.isFinite() || !right.isFinite()) return null
+        crossings.sortBy { it.first }
+        var winding = 0
+        var spanStart = Float.NaN
+        var left = Float.POSITIVE_INFINITY
+        var right = Float.POSITIVE_INFINITY
+        var i = 0
+        while (i < crossings.size) {
+            val t = crossings[i].first
+            val before = winding
+            // Coincident edges of touching glyphs cancel without creating
+            // an artificial seam. Do not merge real narrow empty intervals.
+            do {
+                winding += crossings[i].second
+                i++
+            } while (i < crossings.size &&
+                abs(crossings[i].first - t) <= .0001f)
+            if (before == 0 && winding != 0) spanStart = t
+            if (before != 0 && winding == 0 &&
+                spanStart.isFinite() && spanStart < -.01f && t > .01f) {
+                left = -spanStart
+                right = t
+                break
+            }
+        }
+        if (!left.isFinite() || !right.isFinite() ||
+            !insideOriginalVector(contours, origin)) return null
         // Wide genuine outlines need a bounded Satin bar, not a missing bar.
         // Endpoints are still clamped to the 6 mm machine safety envelope.
         // A large left/right mismatch at a cursive junction is evidence
