@@ -1221,4 +1221,48 @@ class CleanRoomSatinEngineTest {
                 kotlin.math.abs(a.yUnits - b.yUnits) == 20
         })
     }
+
+    @Test
+    fun adaptiveCurveAddsVectorRailOnlyWhenBothEdgesHaveRoom() {
+        val before = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(0f, 0f), CleanRoomSatinEngine.V(0f, 20f))
+        val after = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(4f, 0f), CleanRoomSatinEngine.V(7.9f, 19.6f))
+        val middle = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(2f, 0f), CleanRoomSatinEngine.V(3.95f, 19.8f))
+        val actual = CleanRoomSatinEngine.refineCurvedSatinRows(
+            listOf(before, after), 4f, { _, _ -> middle }, { _, _ -> true })
+        assertEquals(listOf(before, middle, after), actual)
+    }
+
+    @Test
+    fun adaptiveCurveDoesNotCrowdInnerEdgeOrChangeStraightRuns() {
+        val before = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(0f, 0f), CleanRoomSatinEngine.V(0f, 20f))
+        val tight = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(1f, 0f), CleanRoomSatinEngine.V(10f, 18f))
+        val straight = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(4f, 0f), CleanRoomSatinEngine.V(4f, 20f))
+        for (after in listOf(tight, straight)) {
+            val original = listOf(before, after)
+            val actual = CleanRoomSatinEngine.refineCurvedSatinRows(
+                original, 4f, { _, _ -> error("Do not add a rail") }, { _, _ -> true })
+            assertEquals(original, actual)
+        }
+    }
+
+    @Test
+    fun adaptiveCurveRejectsUnsafeCenterChordOrMissingVectorRail() {
+        val before = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(0f, 0f), CleanRoomSatinEngine.V(0f, 20f))
+        val after = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(4f, 0f), CleanRoomSatinEngine.V(7.9f, 19.6f))
+        val middle = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(2f, 0f), CleanRoomSatinEngine.V(3.95f, 19.8f))
+        val original = listOf(before, after)
+        assertEquals(original, CleanRoomSatinEngine.refineCurvedSatinRows(
+            original, 4f, { _, _ -> middle }, { _, _ -> false }))
+        assertEquals(original, CleanRoomSatinEngine.refineCurvedSatinRows(
+            original, 4f, { _, _ -> null }, { _, _ -> true }))
+    }
 }
