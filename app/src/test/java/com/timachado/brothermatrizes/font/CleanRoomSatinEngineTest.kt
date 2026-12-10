@@ -1310,4 +1310,68 @@ class CleanRoomSatinEngineTest {
             contours, CleanRoomSatinEngine.V(12.1f, 15f),
             CleanRoomSatinEngine.V(1f, 0f), 0f))
     }
+
+    @Test
+    fun junctionOwnershipRemovesFullyCoveredCrossStrokeButKeepsNewBranch() {
+        val owner = (0..4).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(0f, i * 4f),
+                CleanRoomSatinEngine.V(20f, i * 4f))
+        }
+        val redundant = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(10f, 0f),
+            CleanRoomSatinEngine.V(10f, 16f))
+        val uncovered = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(14f, 0f),
+            CleanRoomSatinEngine.V(14f, 30f))
+        val plan = CleanRoomSatinEngine.partitionCoveredJunctions(
+            listOf(owner, listOf(redundant, uncovered)), 4f)
+        assertEquals(listOf(owner, listOf(uncovered)), plan)
+    }
+
+    @Test
+    fun junctionOwnershipPreservesActualGapBetweenPriorStitches() {
+        val owner = listOf(0f, 4f, 12f, 16f).map { y ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(0f, y),
+                CleanRoomSatinEngine.V(20f, y))
+        }
+        val branch = listOf(CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(10f, 0f),
+            CleanRoomSatinEngine.V(10f, 16f)))
+        val plan = listOf(owner, branch)
+        assertEquals(plan, CleanRoomSatinEngine.partitionCoveredJunctions(plan, 4f))
+    }
+
+    @Test
+    fun junctionOwnershipNeverPrunesWithinSameColumnOrParallelColumn() {
+        val rows = (0..4).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(0f, i * 4f),
+                CleanRoomSatinEngine.V(20f, i * 4f))
+        }
+        assertEquals(listOf(rows),
+            CleanRoomSatinEngine.partitionCoveredJunctions(listOf(rows), 4f))
+        val adjacent = rows.map { r -> CleanRoomSatinEngine.Rail(
+            r.a.copy(y = r.a.y + 2f), r.b.copy(y = r.b.y + 2f)) }
+        val plan = listOf(rows, adjacent)
+        assertEquals(plan, CleanRoomSatinEngine.partitionCoveredJunctions(plan, 4f))
+    }
+
+    @Test
+    fun junctionOwnershipSplitsPathAtRemovedBarWithoutConnectingSeparatePieces() {
+        val owner = (0..4).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(0f, i * 4f),
+                CleanRoomSatinEngine.V(20f, i * 4f))
+        }
+        fun vertical(x: Float, bottom: Float) = CleanRoomSatinEngine.Rail(
+            CleanRoomSatinEngine.V(x, 0f), CleanRoomSatinEngine.V(x, bottom))
+        val first = vertical(6f, 30f)
+        val middle = vertical(10f, 16f)
+        val last = vertical(14f, 30f)
+        assertEquals(listOf(owner, listOf(first), listOf(last)),
+            CleanRoomSatinEngine.partitionCoveredJunctions(
+                listOf(owner, listOf(first, middle, last)), 4f))
+    }
 }
