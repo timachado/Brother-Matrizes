@@ -892,7 +892,9 @@ internal object CleanRoomSatinEngine {
             }
             endBatch()
         }
-        val partitioned = partitionCoveredJunctions(result, pitch)
+        // The no-op partition may return the original list (e.g. one
+        // uninterrupted stem). Never clear that list before copying it.
+        val partitioned = partitionCoveredJunctions(result, pitch).toList()
         result.clear()
         result.addAll(partitioned)
         // Disconnected dot components of imported fonts can collapse to a
