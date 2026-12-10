@@ -1017,4 +1017,56 @@ class CleanRoomSatinEngineTest {
         assertEquals(1, result.count { it.command == StitchCommand.TRIM })
         assertEquals(source, result.filter { it.command != StitchCommand.TRIM })
     }
+
+    @Test
+    fun widerPitchKeepsContinuousSatinEdgeInsteadOfJumpingEveryRow() {
+        val rails = (0..2).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(i * 10f, 0f),
+                CleanRoomSatinEngine.V(i * 10f, 10f)
+            )
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 3, 0)
+        val outline = listOf(rectangle(-2f, -2f, 24f, 14f))
+        val old = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph)
+        val improved = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            continuousEdge = { a, b ->
+                CleanRoomSatinEngine.canContinueSatinEdge(outline, a, b, 1f)
+            })
+        assertEquals(3, old.count { it.command == StitchCommand.JUMP })
+        assertEquals(1, improved.count { it.command == StitchCommand.JUMP })
+        assertEquals(old.map { it.xUnits to it.yUnits },
+            improved.map { it.xUnits to it.yUnits })
+    }
+
+    @Test
+    fun adaptiveSatinEdgeRejectsCounterDetachedRegionsAndLongChord() {
+        val a = CleanRoomSatinEngine.V(0f, 10f)
+        val b = CleanRoomSatinEngine.V(10f, 10f)
+        val outer = rectangle(-2f, -2f, 24f, 16f)
+        val hole = rectangle(4f, 8f, 2f, 4f).reversed()
+        assertFalse(CleanRoomSatinEngine.canContinueSatinEdge(
+            listOf(outer, hole), a, b, 1f))
+        assertFalse(CleanRoomSatinEngine.canContinueSatinEdge(
+            listOf(rectangle(-2f, -2f, 6f, 16f),
+                rectangle(6f, -2f, 16f, 16f)), a, b, 1f))
+        assertFalse(CleanRoomSatinEngine.canContinueSatinEdge(
+            listOf(outer), a, CleanRoomSatinEngine.V(20f, 10f), 1.2f))
+        assertFalse(CleanRoomSatinEngine.canContinueSatinEdge(
+            listOf(outer), a, b, 0.4f))
+    }
+
+    @Test
+    fun adaptiveSatinEdgeNeverJoinsSeparatePlannedPaths() {
+        val rails = listOf(0f, 10f).map { x ->
+            listOf(CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(x, 0f),
+                CleanRoomSatinEngine.V(x, 10f)))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(rails, 2, 0)
+        val old = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph)
+        val improved = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            continuousEdge = { _, _ -> true })
+        assertEquals(old, improved)
+    }
 }
