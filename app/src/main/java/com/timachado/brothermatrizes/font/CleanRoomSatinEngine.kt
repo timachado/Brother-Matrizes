@@ -679,13 +679,6 @@ internal object CleanRoomSatinEngine {
                 }
             }
         }
-        fun distanceToSegment(p: V, r: Rail): Float {
-            val d = vector(r)
-            val len2 = dot(d, d)
-            if (len2 < .01f) return length(p, r.a)
-            val t = (dot(minus(p, r.a), d) / len2).coerceIn(0f, 1f)
-            return length(p, V(r.a.x + d.x * t, r.a.y + d.y * t))
-        }
         fun crossing(a: Rail, b: Rail): Boolean {
             val u = vector(a)
             val v = vector(b)
@@ -703,23 +696,56 @@ internal object CleanRoomSatinEngine {
             val width = length(rail.a, rail.b)
             if (width < pitch * 2f || width > 61f) return false
             val candidates = cells(rail).flatMap { index[it].orEmpty().asSequence() }
-                .distinct().filter { crossing(rail, it) }.toList()
-            if (candidates.size < 2) return false
-            // 0.25 mm or finer sampling; reserve half a sample step so
-            // even the unsampled interval is within the coverage envelope.
-            val count = ceil(width / minOf(2.5f, radius)).toInt().coerceAtLeast(1)
-            val limit = radius - width / count * .5f
-            if (limit <= 0f) return false
-            return (0..count).all { i ->
-                val t = i.toFloat() / count
-                val p = V(rail.a.x + (rail.b.x - rail.a.x) * t,
-                    rail.a.y + (rail.b.y - rail.a.y) * t)
-                // Include nearby end bars of the same already-owned area:
-                // endpoints need not cross in their interiors.
-                index[cell(p.x) to cell(p.y)].orEmpty().any {
-                    distanceToSegment(p, it) <= limit
+                .distinct().toList()
+            if (candidates.count { crossing(rail, it) } < 2) return false
+            // Exact intervals of the candidate line inside each previous
+            // rail's spacing envelope (strip plus two rounded end caps).
+            // Unlike sparse sampling, the merged intervals must cover the
+            // WHOLE bar, including small gaps between earlier stitches.
+            val dir = V((rail.b.x - rail.a.x) / width,
+                (rail.b.y - rail.a.y) / width)
+            val intervals = mutableListOf<Pair<Float, Float>>()
+            fun add(lo: Float, hi: Float) {
+                val l = max(0f, lo)
+                val h = minOf(width, hi)
+                if (l <= h) intervals += l to h
+            }
+            for (other in candidates) {
+                for (endpoint in listOf(other.a, other.b)) {
+                    val delta = minus(endpoint, rail.a)
+                    val projection = dot(delta, dir)
+                    val perpendicular = cross(dir, delta)
+                    val square = radius * radius - perpendicular * perpendicular
+                    if (square >= 0f) {
+                        val extent = kotlin.math.sqrt(square)
+                        add(projection - extent, projection + extent)
+                    }
+                }
+                val axis = normalized(vector(other)) ?: continue
+                val otherLength = length(other.a, other.b)
+                var lo = 0f
+                var hi = width
+                fun constrain(offset: Float, slope: Float, low: Float, high: Float): Boolean {
+                    if (abs(slope) < .000001f) return offset in low..high
+                    val x = (low - offset) / slope
+                    val y = (high - offset) / slope
+                    lo = max(lo, minOf(x, y))
+                    hi = minOf(hi, maxOf(x, y))
+                    return lo <= hi
+                }
+                val base = minus(rail.a, other.a)
+                if (constrain(dot(base, axis), dot(dir, axis), 0f, otherLength) &&
+                    constrain(cross(axis, base), cross(axis, dir), -radius, radius)) {
+                    add(lo, hi)
                 }
             }
+            var coveredTo = 0f
+            for ((lo, hi) in intervals.sortedBy { it.first }) {
+                if (lo > coveredTo + .001f) return false
+                coveredTo = max(coveredTo, hi)
+                if (coveredTo >= width - .001f) return true
+            }
+            return false
         }
         val output = mutableListOf<List<Rail>>()
         for (path in paths) {
