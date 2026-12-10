@@ -579,6 +579,77 @@ internal object CleanRoomSatinEngine {
         }
     }
 
+    /**
+     * A fixed centre pitch leaves a fan-shaped gap at the outer edge of a
+     * curved satin column. Insert at most one genuine transverse vector bar
+     * per eligible gap, without packing the inner edge or crossing a branch.
+     * Straight runs, rejected candidates and separate batches stay unchanged.
+     */
+    internal fun refineCurvedSatinRows(
+        rows: List<Rail>,
+        pitch: Float,
+        candidateAt: (V, V) -> Rail?,
+        centerSegmentSafe: (V, V) -> Boolean
+    ): List<Rail> {
+        require(pitch.isFinite() && pitch > 0f)
+        if (rows.size < 2) return rows
+        fun direction(r: Rail) = normalized(V(r.b.x - r.a.x, r.b.y - r.a.y))
+        fun grid(v: V) = V(v.x.roundToInt().toFloat(), v.y.roundToInt().toFloat())
+        fun dot(a: V, b: V) = a.x * b.x + a.y * b.y
+        fun side(a: V, b: V, p: V) =
+            (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+        fun crosses(a: Rail, b: Rail): Boolean {
+            val p = grid(a.a)
+            val q = grid(a.b)
+            val u = grid(b.a)
+            val v = grid(b.b)
+            return side(p, q, u) * side(p, q, v) <= 0f &&
+                side(u, v, p) * side(u, v, q) <= 0f
+        }
+        val minimum = max(2f, pitch * .5f)
+        val result = mutableListOf(rows.first())
+        rows.zipWithNext().forEach { (before, after) ->
+            val n1 = direction(before)
+            val n2 = direction(after)
+            if (n1 != null && n2 != null &&
+                dot(n1, n2) in .55f..0.985f &&
+                length(before.middle, after.middle) <= pitch * 1.5f) {
+                val da = length(grid(before.a), grid(after.a))
+                val db = length(grid(before.b), grid(after.b))
+                val outer = max(da, db)
+                // Keep sufficient room on the inner edge for BOTH new
+                // intervals on the machine grid (never a dense fan tip).
+                if (outer > pitch * 1.6f && minOf(da, db) >= minimum * 2f) {
+                    val center = V((before.middle.x + after.middle.x) * .5f,
+                        (before.middle.y + after.middle.y) * .5f)
+                    val normal = normalized(V(n1.x + n2.x, n1.y + n2.y))
+                    val candidate = normal?.let { candidateAt(center, it) }
+                    if (candidate != null) {
+                        val nc = direction(candidate)
+                        val distances = listOf(
+                            length(grid(before.a), grid(candidate.a)),
+                            length(grid(candidate.a), grid(after.a)),
+                            length(grid(before.b), grid(candidate.b)),
+                            length(grid(candidate.b), grid(after.b))
+                        )
+                        if (nc != null && dot(n1, nc) > .8f && dot(n2, nc) > .8f &&
+                            length(candidate.a, candidate.b) <= 60.01f &&
+                            length(candidate.a, candidate.b) <=
+                                max(length(before.a, before.b), length(after.a, after.b)) * 1.15f &&
+                            distances.all { it >= minimum && it < outer } &&
+                            !crosses(before, candidate) && !crosses(candidate, after) &&
+                            centerSegmentSafe(before.middle, candidate.middle) &&
+                            centerSegmentSafe(candidate.middle, after.middle)) {
+                            result += candidate
+                        }
+                    }
+                }
+            }
+            result += after
+        }
+        return result
+    }
+
     internal fun planContours(
         contours: List<List<V>>,
         densityMm: Float,
@@ -636,7 +707,17 @@ internal object CleanRoomSatinEngine {
             val interpolated = resample(route, pitch)
             var batch = mutableListOf<Rail>()
             fun endBatch() {
-                if (batch.isNotEmpty()) result += batch
+                if (batch.isNotEmpty()) {
+                    result += refineCurvedSatinRows(batch, pitch, { center, normal ->
+                        // New bars must come from the original outline, never
+                        // from interpolated needle endpoints across a counter.
+                        val raw = exactVectorRail(contours, center, normal, 0f)
+                        if (raw != null &&
+                            rasterRailStaysInsideOutline(contours, raw.a, raw.b)) {
+                            exactVectorRail(contours, center, normal, pullMm * 10f)
+                        } else null
+                    }) { a, b -> rasterRailStaysInsideOutline(contours, a, b) }
+                }
                 batch = mutableListOf()
             }
             val rawRails = interpolated.mapIndexed { i, c ->
