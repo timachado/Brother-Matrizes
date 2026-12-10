@@ -1265,4 +1265,49 @@ class CleanRoomSatinEngineTest {
         assertEquals(original, CleanRoomSatinEngine.refineCurvedSatinRows(
             original, 4f, { _, _ -> null }, { _, _ -> true }))
     }
+
+    @Test
+    fun overlappingCursiveOutlinesDoNotTruncateSatinAtInternalEdges() {
+        val contours = listOf(
+            rectangle(0f, 0f, 18f, 30f),
+            rectangle(12f, 0f, 18f, 30f))
+        val center = CleanRoomSatinEngine.V(15f, 15f)
+        val rail = CleanRoomSatinEngine.exactVectorRail(
+            contours, center, CleanRoomSatinEngine.V(1f, 0f), 0f)
+        assertNotNull(rail)
+        assertEquals(0f, rail!!.a.x, .001f)
+        assertEquals(30f, rail.b.x, .001f)
+        val reverse = CleanRoomSatinEngine.exactVectorRail(
+            contours, center, CleanRoomSatinEngine.V(-1f, 0f), 0f)
+        assertEquals(rail.b, reverse!!.a)
+        assertEquals(rail.a, reverse.b)
+    }
+
+    @Test
+    fun coincidentCursiveContourEdgesDoNotCreateFalseSeam() {
+        val contours = listOf(
+            rectangle(0f, 0f, 15f, 30f),
+            rectangle(15f, 0f, 15f, 30f))
+        val rail = CleanRoomSatinEngine.exactVectorRail(
+            contours, CleanRoomSatinEngine.V(12f, 15f),
+            CleanRoomSatinEngine.V(1f, 0f), 0f)
+        assertNotNull(rail)
+        assertEquals(0f, rail!!.a.x, .001f)
+        assertEquals(30f, rail.b.x, .001f)
+    }
+
+    @Test
+    fun trueNarrowCounterStillStopsSatinAtItsActualBoundary() {
+        val contours = listOf(rectangle(0f, 0f, 30f, 30f),
+            rectangle(12f, 4f, .2f, 22f).reversed())
+        val rail = CleanRoomSatinEngine.exactVectorRail(
+            contours, CleanRoomSatinEngine.V(6f, 15f),
+            CleanRoomSatinEngine.V(1f, 0f), 0f)
+        assertNotNull(rail)
+        assertEquals(0f, rail!!.a.x, .001f)
+        assertEquals(12f, rail.b.x, .001f)
+        assertNull(CleanRoomSatinEngine.exactVectorRail(
+            contours, CleanRoomSatinEngine.V(12.1f, 15f),
+            CleanRoomSatinEngine.V(1f, 0f), 0f))
+    }
 }
