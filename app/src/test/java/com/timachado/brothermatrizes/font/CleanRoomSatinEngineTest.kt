@@ -1069,4 +1069,57 @@ class CleanRoomSatinEngineTest {
             continuousEdge = { _, _ -> true })
         assertEquals(old, improved)
     }
+
+    @Test
+    fun centerRunTurnsIntoReverseSatinWithoutUnnecessaryJump() {
+        val rails = (0..5).map { i ->
+            CleanRoomSatinEngine.Rail(
+                CleanRoomSatinEngine.V(i * 4f, 0f),
+                CleanRoomSatinEngine.V(i * 4f, 20f))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 6, 0)
+        val outline = listOf(rectangle(-2f, -2f, 24f, 24f))
+        val old = CleanRoomSatinEngine.stitchPlannedGlyphForTest(
+            glyph, SatinUnderlayMode.CENTER)
+        val improved = CleanRoomSatinEngine.stitchPlannedGlyphForTest(
+            glyph, SatinUnderlayMode.CENTER,
+            underlayTurn = { a, b ->
+                CleanRoomSatinEngine.canSewUnderlayTurn(outline, a, b)
+            })
+        assertEquals(old.count { it.command == StitchCommand.JUMP } - 1,
+            improved.count { it.command == StitchCommand.JUMP })
+        assertEquals(old.map { it.xUnits to it.yUnits },
+            improved.map { it.xUnits to it.yUnits })
+        assertEquals(StitchCommand.STITCH,
+            improved.first { it.xUnits == 20 && it.yUnits == 0 }.command)
+        assertEquals(6, improved.zipWithNext().count { (a, b) ->
+            b.command == StitchCommand.STITCH && a.xUnits == b.xUnits &&
+                kotlin.math.abs(a.yUnits - b.yUnits) == 20
+        })
+    }
+
+    @Test
+    fun underlayTurnCannotCrossCounterOrExtendBeyondThreeMillimeters() {
+        val outer = rectangle(-2f, -2f, 50f, 24f)
+        val hole = rectangle(4f, 8f, 2f, 4f).reversed()
+        val a = CleanRoomSatinEngine.V(0f, 10f)
+        val b = CleanRoomSatinEngine.V(10f, 10f)
+        assertTrue(CleanRoomSatinEngine.canSewUnderlayTurn(listOf(outer), a, b))
+        assertFalse(CleanRoomSatinEngine.canSewUnderlayTurn(listOf(outer, hole), a, b))
+        assertFalse(CleanRoomSatinEngine.canSewUnderlayTurn(listOf(outer), a,
+            CleanRoomSatinEngine.V(35f, 10f)))
+    }
+
+    @Test
+    fun reverseTurnDoesNotAddCoverageWhenUnderlayIsDisabled() {
+        val rails = (0..5).map { i ->
+            CleanRoomSatinEngine.Rail(CleanRoomSatinEngine.V(i * 4f, 0f),
+                CleanRoomSatinEngine.V(i * 4f, 20f))
+        }
+        val glyph = CleanRoomSatinEngine.PlannedGlyph(listOf(rails), 6, 0)
+        val old = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph)
+        val improved = CleanRoomSatinEngine.stitchPlannedGlyphForTest(glyph,
+            underlayTurn = { _, _ -> true })
+        assertEquals(old, improved)
+    }
 }
