@@ -31,38 +31,87 @@ class InnovisCenteredPesQaTest {
         )
     ).getOrThrow()
 
-    private fun pecOrigins(bytes: ByteArray): Pair<Int, Int> {
+    private data class Needle(val x: Int, val y: Int)
+    private data class PecStream(val stitches: List<Needle>, val width: Int, val height: Int)
+
+    // Independent PEC delta decoder: deliberately does not call
+    // EmbroideryIO or assume a four-byte origin header.
+    private fun decodePec(bytes: ByteArray): PecStream {
         assertEquals("#PES0001", bytes.copyOfRange(0, 8).toString(Charsets.US_ASCII))
-        val offset = (bytes[8].toInt() and 255) or
-            ((bytes[9].toInt() and 255) shl 8) or
-            ((bytes[10].toInt() and 255) shl 16) or
-            ((bytes[11].toInt() and 255) shl 24)
-        val start = offset + 512 + 16
-        fun word(index: Int): Int =
-            ((bytes[start + index].toInt() and 255) shl 8) or
-                (bytes[start + index + 1].toInt() and 255)
-        val x = word(0)
-        val y = word(2)
-        assertEquals(0x9000, x and 0xF000)
-        assertEquals(0x9000, y and 0xF000)
-        return (x and 0x0FFF) to (y and 0x0FFF)
+        fun u(i: Int) = bytes[i].toInt() and 255
+        fun le(i: Int, n: Int): Int =
+            (0 until n).fold(0) { value, j -> value or (u(i + j) shl (j * 8)) }
+        val block = le(8, 4) + 512
+        val end = block + le(block + 2, 3)
+        assertTrue(block >= 524 && end <= bytes.size)
+        assertEquals(0x31, u(block + 5))
+        assertEquals(0xFF, u(block + 6))
+        assertEquals(0xF0, u(block + 7))
+        var cursor = block + 16
+        var x = 0
+        var y = 0
+        var ended = false
+        val stitches = mutableListOf<Needle>()
+        fun axis(): Pair<Int, Boolean> {
+            check(cursor < end)
+            val hi = u(cursor++)
+            if (hi and 0x80 == 0) {
+                return (if (hi >= 64) hi - 128 else hi) to false
+            }
+            check(cursor < end)
+            val value = ((hi and 15) shl 8) or u(cursor++)
+            return (if (value >= 2048) value - 4096 else value) to
+                (hi and 0x30 != 0)
+        }
+        while (cursor < end) {
+            if (u(cursor) == 0xFF) {
+                ended = true
+                break
+            }
+            if (u(cursor) == 0xFE && cursor + 2 < end && u(cursor + 1) == 0xB0) {
+                cursor += 3
+                continue
+            }
+            val (dx, moveX) = axis()
+            val (dy, moveY) = axis()
+            x += dx
+            y += dy
+            if (!moveX && !moveY) stitches += Needle(x, y)
+        }
+        assertTrue("Fim PEC precisa existir dentro do bloco declarado", ended)
+        assertTrue("A matriz precisa conter pontadas", stitches.isNotEmpty())
+        return PecStream(stitches, le(block + 8, 2), le(block + 10, 2))
     }
 
     @Test
-    fun optInProfileCentersOriginWithoutChangingBoundsOrStitchCount() {
+    fun centeredMachineProfileKeepsEveryNeedlePositionWithoutExtraOriginJump() {
         val original = sample()
         val standard = MatrixConverter.convert(original, "PES", "padrao").getOrThrow()
         val centered = MatrixConverter.convert(
             original, "PES", "central_qa", PesExportProfile.BROTHER_CENTERED_QA
         ).getOrThrow()
 
-        assertEquals(0 to 0, pecOrigins(standard.bytes))
-        val (x, y) = pecOrigins(centered.bytes)
-        assertTrue("Origem centralizada deve codificar metade da largura", x > 100)
-        assertTrue("Origem centralizada deve codificar metade da altura", y > 100)
-        assertTrue(abs(x - original.bounds.widthMm * 5f) < 4f)
-        assertTrue(abs(y - original.bounds.heightMm * 5f) < 4f)
+        val legacy = decodePec(standard.bytes)
+        val corrected = decodePec(centered.bytes)
         assertNotEquals(standard.bytes.toList(), centered.bytes.toList())
+        assertEquals(legacy.width, corrected.width)
+        assertEquals(legacy.height, corrected.height)
+        assertEquals("O perfil nao pode perder pontadas", legacy.stitches.size, corrected.stitches.size)
+        val minX = corrected.stitches.minOf { it.x }
+        val maxX = corrected.stitches.maxOf { it.x }
+        val minY = corrected.stitches.minOf { it.y }
+        val maxY = corrected.stitches.maxOf { it.y }
+        assertTrue("Toda a geometria deve estar centrada em X", abs(minX + maxX) <= 4)
+        assertTrue("Toda a geometria deve estar centrada em Y", abs(minY + maxY) <= 4)
+        assertTrue(abs(maxX - minX - original.bounds.widthMm * 10f) < 6f)
+        assertTrue(abs(maxY - minY - original.bounds.heightMm * 10f) < 6f)
+
+        val dx = legacy.stitches.first().x - corrected.stitches.first().x
+        val dy = legacy.stitches.first().y - corrected.stitches.first().y
+        assertTrue("Cada ponto precisa preservar a ordem e o desenho",
+            legacy.stitches.zip(corrected.stitches).all { (a, b) ->
+                a.x - b.x == dx && a.y - b.y == dy
+            })
 
         for (file in listOf(standard, centered)) {
             val result = EmbroideryIoParser.parse(file.fileName, file.bytes)
