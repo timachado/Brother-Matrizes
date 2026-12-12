@@ -191,9 +191,15 @@ object MatrixConverter {
 
             val bytes =
                 if (format == "PES" && !forPeDesign) {
-                    // O PES v1 otimizado para a máquina fica exatamente igual.
+                    // Preserve legacy export; correct only the isolated Innov-is profile.
                     PesHoopPositionMetadata.write(
-                        addBrotherPecOrigin(rawBytes, pattern),
+                        // The first two 0x9xxx words are actual PEC JUMP
+                        // commands, not independent position metadata.
+                        // In the isolated centered profile the encoder already
+                        // writes the initial needle movement. Do not prepend
+                        // another displacement to the stitch stream.
+                        if (pesExportProfile == PesExportProfile.BROTHER_CENTERED_QA)
+                            rawBytes else addBrotherPecOrigin(rawBytes, pattern),
                         normalized
                     )
                 } else {
